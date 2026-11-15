@@ -1,0 +1,27 @@
+/build/
+/assets/
+/hdd*/
+*.iso
+*.xbe
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.obj
+*.lib
+*.zip
+*.7z
+*.rar
+__pycache__/
+*.pyc
+/.env
+/.env.*
+
+# Local scan reports and analysis evidence are regenerated from private inputs.
+/config/retail/scan.log
+/config/retail/scan.json
+/config/retail/command-candidates.json
+/research/*
+!/research/STATUS.md
+!/research/audio-routing.md
+!/research/calculated-audio.md
