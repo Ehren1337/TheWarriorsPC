@@ -1,0 +1,13 @@
+include_guard(GLOBAL)
+
+include("${CMAKE_CURRENT_LIST_DIR}/NativeHostLog.cmake")
+get_filename_component(TEMP_SDL_GAMEPAD_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+add_library(temp_sdl_gamepad STATIC "${TEMP_SDL_GAMEPAD_ROOT}/src/input/sdl_gamepad.cpp")
+add_library(temp-recomp::sdl_gamepad ALIAS temp_sdl_gamepad)
+target_compile_features(temp_sdl_gamepad PUBLIC cxx_std_20)
+target_compile_definitions(temp_sdl_gamepad PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_include_directories(temp_sdl_gamepad PUBLIC "${TEMP_SDL_GAMEPAD_ROOT}/src/input")
+target_link_libraries(temp_sdl_gamepad PRIVATE temp-recomp::host_log SDL3::SDL3-static)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(temp_sdl_gamepad PRIVATE -O2 -g -march=x86-64-v2 -fno-strict-aliasing)
+endif()

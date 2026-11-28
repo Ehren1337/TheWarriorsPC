@@ -5,8 +5,9 @@ The Warriors USA retail Xbox disc image.
 
 ## Build and play
 
-Use the matching shared temp-recomp development checkout at
-`../temp-recomp`, or set `TEMP_RECOMP_SDK` to its folder.
+Build.bat uses the pinned shared SDK under `vendor/temp-recomp`. It also
+supports an adjacent shared `temp-recomp` checkout and a kit selected
+through `TEMP_RECOMP_SDK`.
 
 1. Put your USA retail `.iso` directly in `ISO/`. Any filename works.
 2. Double-click **Build.bat**. The builder checks the required tools and asks for

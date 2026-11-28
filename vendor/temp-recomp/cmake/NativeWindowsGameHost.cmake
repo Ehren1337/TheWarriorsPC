@@ -1,0 +1,10 @@
+include_guard(GLOBAL)
+
+function(temp_recomp_add_windows_game_host target)
+    get_filename_component(sdk_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    add_library(${target} STATIC "${sdk_root}/src/runtime/windows_game_host.cpp")
+    target_compile_features(${target} PUBLIC cxx_std_20)
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE)
+    target_include_directories(${target} PUBLIC "${sdk_root}/src/runtime")
+    target_link_libraries(${target} PRIVATE user32 gdi32 winmm)
+endfunction()

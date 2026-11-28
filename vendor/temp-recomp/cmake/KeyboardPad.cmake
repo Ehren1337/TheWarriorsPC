@@ -1,0 +1,8 @@
+include_guard(GLOBAL)
+add_library(temp_keyboard_pad INTERFACE)
+add_library(temp-recomp::keyboard_pad ALIAS temp_keyboard_pad)
+target_compile_features(temp_keyboard_pad INTERFACE cxx_std_20)
+target_include_directories(temp_keyboard_pad INTERFACE "${CMAKE_CURRENT_LIST_DIR}/../src/input")
+if(WIN32)
+    target_link_libraries(temp_keyboard_pad INTERFACE user32)
+endif()

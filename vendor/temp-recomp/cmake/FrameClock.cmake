@@ -1,0 +1,5 @@
+include_guard(GLOBAL)
+get_filename_component(TEMP_FRAME_CLOCK_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+add_library(temp_frame_clock INTERFACE)
+add_library(temp-recomp::frame_clock ALIAS temp_frame_clock)
+target_include_directories(temp_frame_clock INTERFACE "${TEMP_FRAME_CLOCK_ROOT}/src/runtime")

@@ -4,3 +4,5 @@
 *.toml text eol=lf
 *.json text eol=lf
 *.md text eol=lf
+/vendor/temp-recomp/** -text
+/Build.bat -text

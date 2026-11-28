@@ -1,0 +1,267 @@
+{
+  "repository": "https://github.com/sp00nznet/xboxrecomp",
+  "imported_commit": "766ecefcd7fb2a9b344de8ec891f6fe9ea14261b",
+  "scope": "Standalone MIT format readers and renderer helpers extracted from the locally optimized tree. No legacy CPU/kernel/audio/NV2A runtime or old recompiler.",
+  "files": {
+    "LICENSE": {
+      "original_path": "LICENSE",
+      "sha256": "969c26f4e5da359fea84127dfecd3057729cfed75211fb324bdb42af6c087614"
+    },
+    "NOTICE": {
+      "original_path": "NOTICE",
+      "sha256": "6940d2d2cda62e44513af347817ec1f6a67de8ccbcfc5f7e4640539a874727c5"
+    },
+    "src/render/bump2d.h": {
+      "original_path": "src/render/bump2d.h",
+      "sha256": "aeb367a36157e1873d7bfb72193ee712111b3172d96e2292bde97b0a59f1465b"
+    },
+    "src/render/clear_state.h": {
+      "original_path": "src/render/clear_state.h",
+      "sha256": "707d93a31a72c61771597f4c7acd3b06e69c89e3115c95d606ce904519832a66"
+    },
+    "src/render/clip_regions.h": {
+      "original_path": "src/render/clip_regions.h",
+      "sha256": "d22d083ff489df86517588cdc58df12d0301c67527d4b038669dfe4edefc1cbc"
+    },
+    "src/render/CMakeLists.txt": {
+      "original_path": "src/render/CMakeLists.txt",
+      "sha256": "18d3760f4f54bee51efe3a50e0a9b5dc98379b95544b78101f204301495b045b"
+    },
+    "src/render/color_finish.h": {
+      "original_path": "src/render/color_finish.h",
+      "sha256": "6339f1e05461d8f1e34503aaec3f2b08adaf25cbfee76110dfcd1605a135fdd4"
+    },
+    "src/render/color_uniform.h": {
+      "original_path": "src/render/color_uniform.h",
+      "sha256": "ec2794aa105f966a06ca98860a2c30e9516ffa23e7c581004ec4bde99f2ea55d"
+    },
+    "src/render/d3d11_blend_state.h": {
+      "original_path": "src/render/d3d11_blend_state.h",
+      "sha256": "77a4050ef8b9292a967ebcb6c564300e6242a8987ebe83aabdb41160ec512c53"
+    },
+    "src/render/d3d11_depth_state.h": {
+      "original_path": "src/render/d3d11_depth_state.h",
+      "sha256": "a38c1373974e677d367fa272f3b73feb45553c75e5bb3a3c298d15a1fa87ae4b"
+    },
+    "src/render/d3d11_image.h": {
+      "original_path": "src/render/d3d11_image.h",
+      "sha256": "3f75692302701dfd07005718692c232c8dd40e0b915b3c2adfd25b234108be79"
+    },
+    "src/render/d3d11_mesh.h": {
+      "original_path": "src/render/d3d11_mesh.h",
+      "sha256": "7f644786ef4b2ebb254be4624b59c72682e322529db7231d4e0462ba4efc3f18"
+    },
+    "src/render/d3d11_sampler_state.h": {
+      "original_path": "src/render/d3d11_sampler_state.h",
+      "sha256": "681ed9d86eb321c63d3a1a27464bfacd5782713c26d4559874e3c42f32910b68"
+    },
+    "src/render/deferred_release.h": {
+      "original_path": "src/render/deferred_release.h",
+      "sha256": "caba746ba1653d50f6cb82927171732f37ca67e6d520431e32162c5e73c9a5f7"
+    },
+    "src/render/depth_binding.h": {
+      "original_path": "src/render/depth_binding.h",
+      "sha256": "4108b711c33be13d38b87275d7bb9fd7fbae707a5b2bc71c2680822c5499d416"
+    },
+    "src/render/depth_range.h": {
+      "original_path": "src/render/depth_range.h",
+      "sha256": "6dba7e8a65c899e5a258dc251252aa2cc6982ae0e16a1c6b322d658414a50b60"
+    },
+    "src/render/frame_sequence.h": {
+      "original_path": "src/render/frame_sequence.h",
+      "sha256": "7af689cc92114c58464906ddb195ada6e88605668256f851204275f95081caf4"
+    },
+    "src/render/image.h": {
+      "original_path": "src/render/image.h",
+      "sha256": "8e0d10ae5ab59a18f21fdfb0ee04654e249048875b09d7ca07856e9e90949dd2"
+    },
+    "src/render/image_content.h": {
+      "original_path": "src/render/image_content.h",
+      "sha256": "3603726eb062d0b858c60f2f180a0ccdb33463db0a3fd1a42b5cd9d4dd71fa52"
+    },
+    "src/render/image_morton.h": {
+      "original_path": "src/render/image_morton.h",
+      "sha256": "bfd0aa66b64ec885c7045318c3819f3d53ce662c4d9111e93c61a81ea9d1f9ee"
+    },
+    "src/render/image_morton_shader.h": {
+      "original_path": "src/render/image_morton_shader.h",
+      "sha256": "89a13d008bbf9e95acb0ef99293d8a1078c4da54de1be0952f70100c35f1e663"
+    },
+    "src/render/image_overwrite.h": {
+      "original_path": "src/render/image_overwrite.h",
+      "sha256": "8c002ff1ff8f5538391786b2ce41366f66c75843fdb94c4e553917d9d7834e22"
+    },
+    "src/render/image_pool.h": {
+      "original_path": "src/render/image_pool.h",
+      "sha256": "552a526ad9ac709975a1ef0bea87d6149def9d12946ef7803b3a4cf6ab45d69a"
+    },
+    "src/render/image_residency.h": {
+      "original_path": "src/render/image_residency.h",
+      "sha256": "8e2deea6d2b569a0c413416d9ecc4a2939507207e31414dcf4f9137899c704a4"
+    },
+    "src/render/image_upload.h": {
+      "original_path": "src/render/image_upload.h",
+      "sha256": "6ce177ce8803b4428c97b62d4baca72b38286470012aec1b5661ddc805683586"
+    },
+    "src/render/immediate_attributes.h": {
+      "original_path": "src/render/immediate_attributes.h",
+      "sha256": "b8e511f84fd9d50c816a51c41b66749afe53bf42a10a1f3ba0aad7faad58383b"
+    },
+    "src/render/index_segment.h": {
+      "original_path": "src/render/index_segment.h",
+      "sha256": "9c202e843527d49e0f648ee235480baedae37a3c1e45d8ed181b620de3b204b7"
+    },
+    "src/render/lighting_constants.h": {
+      "original_path": "src/render/lighting_constants.h",
+      "sha256": "f5bde7777b8266c0f2c9c252fa82e7a089dcea3ee7ae7633b4220ed75deecbde"
+    },
+    "src/render/material_binding.h": {
+      "original_path": "src/render/material_binding.h",
+      "sha256": "ef888b0b17a6a161525caa526ef65583df8cf729bc326954b1023d12f7e55628"
+    },
+    "src/render/material_graph.h": {
+      "original_path": "src/render/material_graph.h",
+      "sha256": "e3e5aebd5f82952482c972e680500bd5968f9d56d90983e9e91f8af62a7aa011"
+    },
+    "src/render/matrix_constants.h": {
+      "original_path": "src/render/matrix_constants.h",
+      "sha256": "4b86ddf5331243b36d6e5ba2e4f7d0a6b01fab8262e69ba2c6ce46642c531f53"
+    },
+    "src/render/mesh.h": {
+      "original_path": "src/render/mesh.h",
+      "sha256": "1a37e6cf8f96a6fa6a82e8f8dbd06efedc63cdf975410b4e9936a22561ce9667"
+    },
+    "src/render/palette_binding.h": {
+      "original_path": "src/render/palette_binding.h",
+      "sha256": "4d655c7cb6b9af50078ebe9bfe6f12e9b31431895bac9455a40bc0186d95bc17"
+    },
+    "src/render/pixel_binding.h": {
+      "original_path": "src/render/pixel_binding.h",
+      "sha256": "cd82d9f47ab2ef62bdb84589701ba94ab05f1b31d23d75902e59ab2f28110db3"
+    },
+    "src/render/plane_copy.h": {
+      "original_path": "src/render/plane_copy.h",
+      "sha256": "92c09bba5b86da59e20d6a3256c6cdaa47a99c8670fcc78d467de7cf08271bbf"
+    },
+    "src/render/point_size.h": {
+      "original_path": "src/render/point_size.h",
+      "sha256": "babc4b84bf6d1e08de2675f29fdf152732d74d4a33f12e363c33d78dbb82fbb9"
+    },
+    "src/render/raster_binding.h": {
+      "original_path": "src/render/raster_binding.h",
+      "sha256": "3da821d821844cceffb7a6e4dc1c7d6fc540e602db4d32929a5f693eebb01f33"
+    },
+    "src/render/render_state.h": {
+      "original_path": "src/render/render_state.h",
+      "sha256": "d0040d23110135b76908d67c08c52b53881f154032564ea79ab6714743558d99"
+    },
+    "src/render/resource_binding.h": {
+      "original_path": "src/render/resource_binding.h",
+      "sha256": "3daca88ea28f09b577137852ad533f74a2aa966ad1c940d62e45c00f5d38b6c2"
+    },
+    "src/render/resource_retirement.h": {
+      "original_path": "src/render/resource_retirement.h",
+      "sha256": "121d833e2705da405e01e097d202be9886e5af801a4fedb28abd2df76da35e45"
+    },
+    "src/render/sample_policy.h": {
+      "original_path": "src/render/sample_policy.h",
+      "sha256": "141b4931226af83b078b75deefd3ee857e9c08ae58ea9e9a83043eda8e62b231"
+    },
+    "src/render/sampler_binding.h": {
+      "original_path": "src/render/sampler_binding.h",
+      "sha256": "2536c74eb136ded70db30f45ed4fe944fba0dbf97390027fb7aa552da2619044"
+    },
+    "src/render/shader_text.h": {
+      "original_path": "src/render/shader_text.h",
+      "sha256": "d04fa54d9a79391a0de87140b1ca0180e4d8c4230cc35af296009400e93b254a"
+    },
+    "src/render/surface_transfer.c": {
+      "original_path": "src/render/surface_transfer.c",
+      "sha256": "ea58cf8c5ad953707e5dea8f57f5a7e4c543792626062aa8b40d2c4f57c78e0f"
+    },
+    "src/render/surface_transfer.h": {
+      "original_path": "src/render/surface_transfer.h",
+      "sha256": "a5a70d59ebecb5596168101338f3f475ae5834ca8782ff972b514ce2fa5c27cd"
+    },
+    "src/render/surface_transfer_avx2.c": {
+      "original_path": "src/render/surface_transfer_avx2.c",
+      "sha256": "864c87a45ebd1cd62eb0515ba51e68a4a7ce0a1f9936872fc91fd7afda3b0535"
+    },
+    "src/render/target_bindings.h": {
+      "original_path": "src/render/target_bindings.h",
+      "sha256": "2a335512345d0846f9d39943b9f3577ce8a98b827e9eb5a42dcef86273803d62"
+    },
+    "src/render/target_layout.h": {
+      "original_path": "src/render/target_layout.h",
+      "sha256": "4e22e9d8f82eea85f06dfabdb320feecb22f4c500516a1198b77136774ca4efe"
+    },
+    "src/render/texture_inputs.h": {
+      "original_path": "src/render/texture_inputs.h",
+      "sha256": "1009c1c4420a660da608ea64f153ffed34f170d4ab6c9f16a4cc7c8bb1c37642"
+    },
+    "src/render/uniform_colors.h": {
+      "original_path": "src/render/uniform_colors.h",
+      "sha256": "23273f63a8628f4d2d589466af2de0bd5225ae3b82bcc68d8742c7cfcd129b2a"
+    },
+    "src/render/vector_uniform.h": {
+      "original_path": "src/render/vector_uniform.h",
+      "sha256": "4a1665027141e9cde2fda910701d41981cbc31cdf9eaee9bd78318c9d61514d7"
+    },
+    "src/render/vertex_binding.h": {
+      "original_path": "src/render/vertex_binding.h",
+      "sha256": "617e6d0afca358a87533d076f2d008076cb6ba9d45b092277500e8ed127e420e"
+    },
+    "src/render/vertex_graph.h": {
+      "original_path": "src/render/vertex_graph.h",
+      "sha256": "76cd5daee452a246afb4838c269904941391ab56b0c43752f7353f32f6ae02b8"
+    },
+    "src/render/vertex_layout.h": {
+      "original_path": "src/render/vertex_layout.h",
+      "sha256": "6262acb2fbc8f9182f4c07511b345f04079a0dda759fe2b3fed01b991337050c"
+    },
+    "src/render/vertex_outputs.h": {
+      "original_path": "src/render/vertex_outputs.h",
+      "sha256": "6d050199cfb9f4e7089185a0f57198749aefc6a1db37b630f7c3cc2f8cdd251f"
+    },
+    "src/render/vertex_stream.h": {
+      "original_path": "src/render/vertex_stream.h",
+      "sha256": "233a22d3e6fc9980e711af7bd6fd49e89e5193792b720dd183a7c0b4e3778f5a"
+    },
+    "src/render/view_layers.h": {
+      "original_path": "src/render/view_layers.h",
+      "sha256": "25448b338e80f32d21c95a6ab8f00dbc02ce31e780b3339afc4cf50522c4e15a"
+    },
+    "tools/__init__.py": {
+      "original_path": "tools/__init__.py",
+      "sha256": "2ed985cc12685dcf01ed420eac4249486e0db8092dae52f88199983e807cb4cc"
+    },
+    "tools/xbe_parser/__init__.py": {
+      "original_path": "tools/xbe_parser/__init__.py",
+      "sha256": "e1b1a0bdb06b9c9cfe4e4a9de1e15e9faafb68064ea77e612c6119195899bb60"
+    },
+    "tools/xbe_parser/__main__.py": {
+      "original_path": "tools/xbe_parser/__main__.py",
+      "sha256": "487cf3bdb662dbfbab9a264bfffbefceb3eaffafefd51b9b0b03355b82b0603e"
+    },
+    "tools/xbe_parser/xbe_parser.py": {
+      "original_path": "tools/xbe_parser/xbe_parser.py",
+      "sha256": "ec005e549f0613321c65db938c751e5f56c20ea58743ad16e0b973a097a90b61"
+    },
+    "tools/xiso/__init__.py": {
+      "original_path": "tools/xiso/__init__.py",
+      "sha256": "c4579c752ec4eff60c4279fba16d9c6c381003d0adfcfc1ae7fb18dc7fb61511"
+    },
+    "tools/xiso/__main__.py": {
+      "original_path": "tools/xiso/__main__.py",
+      "sha256": "d7fdd0dac5893b574a1ada7d002aad1cf61e0b92e21293762a5c7f9acde022e0"
+    },
+    "tools/xiso/test_xdvdfs.py": {
+      "original_path": "tools/xiso/test_xdvdfs.py",
+      "sha256": "316b6e368eb76cb15a4a3696eab9755d85f3dea0073b811c87d0afc939c5518c"
+    },
+    "tools/xiso/xdvdfs.py": {
+      "original_path": "tools/xiso/xdvdfs.py",
+      "sha256": "d9715ccb3cac419faddffcd7e0bf19039ad0f66ef3a8f7a84bbecdbd3fae1d5f"
+    }
+  }
+}

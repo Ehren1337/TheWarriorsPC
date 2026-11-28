@@ -1,0 +1,50 @@
+# Partial older-library layout, verified from the routines named below.
+# Unknown fields are intentionally absent. This is not a 5849 layout alias.
+[layout]
+Xapi_UtilityMountVersion = 3911    # Reviewed BOOL mount + original NTSTATUS/TLS error helper
+CDevice_Push = 0x0                 # PushReserve reads the cursor
+CDevice_PushThreshold = 0x4        # PushReserve compares the cursor to this limit
+CDevice_Size = 0x2b90             # Storage through the final report alias at +2B8C
+CDevice_Time = 0x1c               # SetFence/BlockOnTime resource time, increments by two
+CDevice_Flags = 0xc                # CreateDevice preserves BehaviorFlags & 0x10
+CDevice_RenderTarget = 0x40c       # Clear and SetRenderTarget read this pointer
+CDevice_Depth = 0x410              # GetDepthStencilSurface returns this pointer
+CDevice_SuperSampleX = 0x500       # Clear scales rectangle X
+CDevice_SuperSampleY = 0x504       # Clear scales rectangle Y
+CDevice_Transforms = 0x880         # SetTransform copies 64 bytes at base + type*64
+CDevice_Viewport = 0xb00           # SetViewport stores X/Y/Width/Height/MinZ/MaxZ
+# These are embedded records, deliberately not the modern pointer-field keys.
+CDevice_BackBufferRecords = 0x2150
+CDevice_DepthAllocation = 0x2198
+CDevice_DepthSurfaceRecord = 0x219c
+Surface_RecordSize = 24
+TextureState_Stage = 32            # SetTextureStageStateNotInline uses stage*32
+Stream_Size = 12                   # DeviceTeardown walks 16 stream entries
+Stream_Buffer = 8                  # DeviceTeardown releases the buffer member
+Stream_Stride = 0                  # Original SetStreamSource reads/writes first table field
+VertexShader_RecordVersion = 3925  # Distinct record; not supported by the 5849 builder
+Tile_RecordVersion = 3925         # Original SetTile CPU shadow and driver this pointer
+CDevice_Tiles = 0x21bc
+CDevice_TileController = 0x2308
+Tile_Count = 8
+Tile_Size = 24
+CDevice_ZScale = 0x4f8              # SetRenderTarget/DepthScale writes source format scale
+CDevice_VertexShader = 0x470        # Original SetVertexShader record pointer
+CDevice_VertexShaderHandle = 0x474  # Original public handle/FVF word
+CDevice_VertexProgram = 0x18c0      # Original 136-slot CPU upload bank through 2140
+VertexProgram_Slots = 136
+CDevice_IndexBuffer = 0x47c         # DeviceTeardown internal buffer reference
+CDevice_Textures = 0xba0            # DeviceTeardown four texture references
+CDevice_Palettes = 0xbb0            # DeviceTeardown four palette references
+CDevice_SwapCount = 0x2b60          # Older four-argument Present increments this count
+VBlank_RecordVersion = 3925       # Callback is cdecl(count), not a later info pointer
+CDevice_VBlankCallback = 0x24ec    # Setter writes miniport+1E4; handler calls it
+CDevice_VBlankEvent = 0x24f0       # Source constructor notification event; public wait clears +4
+CDevice_VBlankCount = 0x2b28       # Handler increments miniport+820 before signalling/callback
+
+Xapi_InputVersion = 3911          # Original XPP public state/feedback contracts
+XPP_Current = 0x0                # GetDevices reads this connection word
+XPP_Changed = 0x4                # GetDeviceChanges consumes accumulated changes
+XPP_Previous = 0x8               # GetDevices/Changes update previous connection word
+
+DSound_RecordVersion = 3925       # Original CPU device/refcounts;native hardware boundary

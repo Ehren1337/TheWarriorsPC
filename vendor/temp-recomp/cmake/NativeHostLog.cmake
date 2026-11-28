@@ -1,0 +1,11 @@
+include_guard(GLOBAL)
+
+get_filename_component(TEMP_HOST_LOG_ROOT "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+add_library(temp_host_log STATIC "${TEMP_HOST_LOG_ROOT}/src/runtime/core/log.cpp")
+add_library(temp-recomp::host_log ALIAS temp_host_log)
+target_compile_features(temp_host_log PUBLIC cxx_std_20)
+target_compile_definitions(temp_host_log PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_include_directories(temp_host_log PUBLIC "${TEMP_HOST_LOG_ROOT}/src/runtime")
+if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(temp_host_log PRIVATE -O2 -g -march=x86-64-v2 -fno-strict-aliasing)
+endif()

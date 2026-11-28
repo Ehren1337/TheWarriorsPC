@@ -1,0 +1,12 @@
+include_guard(GLOBAL)
+
+function(temp_recomp_link_kernel_launch_state target)
+    get_filename_component(sdk_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    set(state "${target}_kernel_launch_state")
+    add_library(${state} STATIC "${sdk_root}/src/runtime/kernel_launch_state.cpp")
+    target_compile_features(${state} PRIVATE cxx_std_20)
+    if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(${state} PRIVATE -O2 -g -march=x86-64-v2 -fno-strict-aliasing)
+    endif()
+    target_link_libraries(${target} PRIVATE "$<LINK_ONLY:${state}>")
+endfunction()

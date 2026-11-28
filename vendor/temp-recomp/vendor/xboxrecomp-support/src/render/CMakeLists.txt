@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    project(recomp_render_state LANGUAGES C)
+endif()
+add_library(recomp_render_state INTERFACE)
+target_include_directories(recomp_render_state INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_features(recomp_render_state INTERFACE c_std_11)
+# This core deliberately has no Xbox, operating-system or graphics-SDK link.
+# Its source-specific adapters and device implementations live separately.
+
+# Source-independent, allocation-free physical row transfer and residency scan.
+add_library(recomp_surface_transfer STATIC surface_transfer.c)
+target_compile_features(recomp_surface_transfer PUBLIC c_std_11)
+if(MSVC)
+    target_compile_options(recomp_surface_transfer PRIVATE /experimental:c11atomics)
+endif()
+target_include_directories(recomp_surface_transfer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+if(CMAKE_C_COMPILER_ARCHITECTURE_ID MATCHES "^(X86|x64)$" OR (NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86|x86|i.86)$"))
+    target_sources(recomp_surface_transfer PRIVATE surface_transfer_avx2.c)
+    target_compile_definitions(recomp_surface_transfer PRIVATE RECOMP_SURFACE_AVX2=1)
+    if(MSVC)
+        set_source_files_properties(surface_transfer_avx2.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(surface_transfer_avx2.c PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
