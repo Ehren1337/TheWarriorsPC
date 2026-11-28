@@ -1,0 +1,85 @@
+TheWarriorsPC No-Sale License 1.0
+SPDX-License-Identifier: LicenseRef-TheWarriorsPC-No-Sale-1.0
+
+Copyright (c) 2026 Ehren1337, for original material in which the licensor
+holds the relevant rights. Other copyright holders retain their rights.
+
+1. Scope
+
+"Covered Software" means original code and documentation in TheWarriorsPC that
+Ehren1337 owns and offers under this license, and original contributions
+that their copyright holders expressly offer under this license.
+
+The shared temp-recomp SDK, the vendor/ directory, third-party material,
+material already offered under other terms, and preexisting portions of
+copied or adapted files are excluded. They retain their own licenses and
+notices, including applicable permissions to sell or redistribute them.
+This license grants no rights in original game code, disc images, game
+assets, or trademarks.
+
+An existing file or component license takes precedence for that material.
+This license does not withdraw permissions previously granted under
+another license.
+
+2. Permission to use, fork, modify, and share without charge
+
+Subject to these conditions, each copyright holder offering Covered Software
+grants you worldwide, nonexclusive, royalty-free copyright permission to use,
+copy, build, run, fork, modify, and distribute that Covered Software, in source
+or compiled form, without charging recipients.
+
+You may freely share modified versions and forks subject to these same
+conditions for the Covered Software they contain. Recipients receive these
+permissions directly from the relevant copyright holders. You must not remove
+these permissions or the no-sale condition from the Covered Software.
+
+3. No sale or paid access
+
+You must not sell, rent, license for a fee, or charge for access to, use of,
+or distribution of the Covered Software. This includes original, modified,
+renamed, and forked versions, and paid bundles that contain Covered Software.
+
+You must not make access to or receipt of Covered Software conditional on a
+payment, subscription, purchase, mandatory donation, or other consideration.
+Routing payment through another person does not avoid these conditions.
+
+These restrictions apply only to Covered Software. They do not restrict the
+independent exercise of rights granted by third-party licenses for excluded
+material. This license alone does not authorize a distribution that conflicts
+with another component's license. If a proposed combined distribution cannot
+satisfy all applicable terms, obtain compatible permissions or do not make
+that combined distribution.
+
+4. Notices and ownership
+
+Keep this license, applicable copyright notices, and third-party license and
+attribution notices with redistributed copies. Clearly identify modifications
+so a changed version is not represented as the original release.
+
+This license does not transfer copyright ownership. A fork's authors retain
+their rights in their own original additions without acquiring ownership of
+the preexisting code. No trademark, endorsement, or patent license is granted
+by this document.
+
+5. Output and separate material
+
+Material is not Covered Software merely because this software processed or
+generated it. If output includes portions of Covered Software, those portions
+remain subject to this license. Rights in other code, assets, or data must be
+obtained from their respective rights holders.
+
+6. Duration and compliance
+
+These permissions continue for as long as you comply with these conditions.
+They terminate if you violate them. Termination of your permissions does not
+terminate permissions held by other recipients who remain in compliance.
+Nothing here limits rights that applicable law grants independently of this
+license or overrides mandatory legal protections.
+
+7. No warranty or liability
+
+The Covered Software is provided as is. To the extent permitted by applicable
+law, the copyright holders make no warranties about its quality, fitness for
+any purpose, noninfringement, or operation, and accept no liability for losses,
+damages, or claims arising from its use or distribution. You are responsible
+for checking the licenses applicable to the components you distribute.
