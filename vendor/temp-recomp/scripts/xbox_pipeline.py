@@ -51,7 +51,7 @@ def build(root, env, check=False):
     else:
         subprocess.run(["cmake", "-S", str(root / "tools/xbox"), "-B", str(root / "build/xbox-tools"),
                         "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DTEMP_XBOX_SCANNER_ONLY=OFF",
-                        "-U", "TEMP_XBOX_ZYDIS_SOURCE", "-U", "TEMP_XBOX_TOML_INCLUDE",
+                        "-U", "TEMP_XBOX_ZYDIS_SOURCE", "-U", "TEMP_XBOX_TOML_INCLUDE", "-U", "ZYAN_ZYCORE_PATH",
                         "-DTEMP_XBOX_SOURCE_FINGERPRINT=" + fingerprint], cwd=root, env=env, check=True)
         subprocess.run(["cmake", "--build", str(root / "build/xbox-tools"), "--parallel", "2"],
                        cwd=root, env=env, check=True)

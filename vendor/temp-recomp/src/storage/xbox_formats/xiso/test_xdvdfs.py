@@ -1,7 +1,7 @@
 """
 Self-check for the XDVDFS reader.
 
-Run: py -3 tools/xiso/test_xdvdfs.py
+Run from src: py -3 -m storage.xbox_formats.xiso.test_xdvdfs
 
 Builds a synthetic disc image in memory rather than depending on a real one, so
 this runs anywhere. The properties worth pinning:
@@ -19,12 +19,9 @@ this runs anywhere. The properties worth pinning:
 import io
 import os
 import struct
-import sys
 import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-
-from tools.xiso.xdvdfs import Xiso, XisoError, SECTOR, MAGIC  # noqa: E402
+from .xdvdfs import Xiso, XisoError, SECTOR, MAGIC
 
 ATTR_DIR = 0x10
 

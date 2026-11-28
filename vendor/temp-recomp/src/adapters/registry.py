@@ -2,8 +2,9 @@
 from dataclasses import dataclass
 from pathlib import Path
 import struct
-import sys
 from typing import Protocol
+
+from storage.xbox_formats.xbe_parser.xbe_parser import XBEParser
 
 
 @dataclass(frozen=True)
@@ -25,15 +26,10 @@ class XboxAdapter:
     platform = "xbox"
     capabilities = Capabilities(analyze=True, recompile=True)
 
-    def __init__(self, source: Path):
-        self.source = source
-
     def matches(self, header):
         return header[:4] == b"XBEH"
 
     def inspect(self, path):
-        sys.path.insert(0, str(self.source))
-        from tools.xbe_parser.xbe_parser import XBEParser
         binary = XBEParser(str(path)).parse()
         return {"format": "xbe", "platform": self.platform, "cpu": "x86-32", "entry": hex(binary.header.entry_point),
                 "sections": [s.name for s in binary.sections], "kernel_imports": len(binary.kernel_imports),
@@ -83,10 +79,10 @@ class ElfAdapter:
         return {"format": "elf", "platform": self.platform, "cpu": cpu, "bits": bits, "recompiler_available": False}
 
 
-def detect(path: Path, xbox_source: Path) -> SourceAdapter:
+def detect(path: Path) -> SourceAdapter:
     with path.open("rb") as source:
         header = source.read(64)
-    for adapter in (XboxAdapter(xbox_source), PortableExecutableAdapter(), ElfAdapter()):
+    for adapter in (XboxAdapter(), PortableExecutableAdapter(), ElfAdapter()):
         if adapter.matches(header):
             return adapter
     raise ValueError("Unsupported binary format. Disc images need their platform's extractor; a filename does not establish console support.")

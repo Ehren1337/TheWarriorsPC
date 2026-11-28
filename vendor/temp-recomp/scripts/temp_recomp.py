@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from adapters.registry import detect
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPPORT = ROOT / "vendor/xboxrecomp-support"
 
 
 def environment():
@@ -44,7 +43,7 @@ def setup(check=False):
 
 def require_xbe(path):
     path = path.resolve()
-    adapter = detect(path, SUPPORT)
+    adapter = detect(path)
     if adapter.platform != "xbox" or not adapter.capabilities.recompile:
         raise ValueError("A recompiler/runtime adapter for this input is not implemented yet")
     return path
@@ -60,7 +59,7 @@ def digest(path):
 
 def inspect(path):
     path = path.resolve()
-    metadata = detect(path, SUPPORT).inspect(path)
+    metadata = detect(path).inspect(path)
     metadata["sha256"] = digest(path)
     print(json.dumps(metadata, indent=2))
 
@@ -157,14 +156,16 @@ def main(argv=None):
                 elif args.command == "xbox-bind-producers": xbox_pipeline.bind_producers(ROOT, args, environment())
                 elif args.command == "xbox-analyze-indexed": xbox_pipeline.analyze_indexed(ROOT, args, environment())
                 else: xbox_pipeline.recompile(ROOT, args, environment())
-        elif args.command == "extract": run([sys.executable, "-m", "tools.xiso", "unpack", args.image.resolve(), "-o", args.output.resolve()], cwd=SUPPORT)
+        elif args.command == "extract":
+            from storage.xbox_formats.xiso.__main__ import main as extract
+            return 1 if extract(["unpack", str(args.image.resolve()), "-o", str(args.output.resolve())]) else 0
         elif args.command == "recover":
             if not 1 <= args.max_functions <= 128 or not 32 <= args.cases <= 4096:
                 raise ValueError("Recovery bounds: max-functions 1..128; cases 32..4096")
             if any(importlib.util.find_spec(name) is None for name in ("unicorn", "z3")):
                 raise ValueError("Recovery needs development dependencies: pip install -r config/requirements.txt")
             from recovery.recover import recover
-            report = recover(require_xbe(args.xbe), SUPPORT, args.output, environment(), args.max_functions, args.cases)
+            report = recover(require_xbe(args.xbe), args.output, environment(), args.max_functions, args.cases)
             print(f"Recovery: {report['status']}; {len(report['functions'])} validated candidates. Report: {args.output / 'report.json'}")
             if report['status'] != 'validated_candidates': return 1
         elif args.command == "build": build(args)

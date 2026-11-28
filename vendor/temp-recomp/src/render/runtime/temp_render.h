@@ -5,8 +5,8 @@
 #include "depth_clear.h"
 #include "native_points.h"
 #include "display_gamma.h"
-#include "../../../vendor/xboxrecomp-support/src/render/mesh.h"
-#include "../../../vendor/xboxrecomp-support/src/render/view_layers.h"
+#include "../support/mesh.h"
+#include "../support/view_layers.h"
 #ifdef __cplusplus
 extern "C" {
 #endif

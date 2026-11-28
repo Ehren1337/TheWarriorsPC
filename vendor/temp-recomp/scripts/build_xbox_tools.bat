@@ -21,7 +21,7 @@ if errorlevel 1 (
 )
 cmake -S "%~dp0..\tools\xbox" -B "%~dp0..\build\xbox-tools" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ ^
   -DTEMP_XBOX_SCANNER_ONLY=OFF -DTEMP_XBOX_SOURCE_FINGERPRINT=%TEMP_XBOX_SOURCE_FINGERPRINT% ^
-  -U TEMP_XBOX_ZYDIS_SOURCE -U TEMP_XBOX_TOML_INCLUDE
+  -U TEMP_XBOX_ZYDIS_SOURCE -U TEMP_XBOX_TOML_INCLUDE -U ZYAN_ZYCORE_PATH
 if errorlevel 1 exit /b 1
 cmake --build "%~dp0..\build\xbox-tools" --parallel 2
 if errorlevel 1 exit /b 1

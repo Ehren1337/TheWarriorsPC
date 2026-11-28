@@ -1,5 +1,5 @@
 #include "temp_render.h"
-#include "../../../vendor/xboxrecomp-support/src/render/d3d11_mesh.h"
+#include "../support/d3d11_mesh.h"
 #include "plume_d3d11.h"
 #include <cstdio>
 #include <memory>

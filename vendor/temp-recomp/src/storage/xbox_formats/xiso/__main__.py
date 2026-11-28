@@ -1,9 +1,9 @@
 """
 List or extract files from an Xbox disc image.
 
-    py -3 -m tools.xiso ls      game.iso
-    py -3 -m tools.xiso get     game.iso default.xbe -o game/
-    py -3 -m tools.xiso unpack  game.iso -o extracted/
+    py -3 -m storage.xbox_formats.xiso ls      game.iso
+    py -3 -m storage.xbox_formats.xiso get     game.iso default.xbe -o game/
+    py -3 -m storage.xbox_formats.xiso unpack  game.iso -o extracted/
 """
 
 import argparse
@@ -51,7 +51,7 @@ def cmd_unpack(args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="tools.xiso", description=__doc__,
+    ap = argparse.ArgumentParser(prog="storage.xbox_formats.xiso", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 

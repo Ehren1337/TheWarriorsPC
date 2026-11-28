@@ -9,6 +9,8 @@ import sys
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from storage.xbox_formats.disc_input import read_default_xbe
 
 
 def digest(path):
@@ -36,16 +38,7 @@ def validate_project(project, image=None, check=False):
     else:
         if image is None:
             raise ValueError("Game input missing. Supply your own ISO with -Image, or put its matching default.xbe in assets/retail/.")
-        sys.path.insert(0, str(ROOT / "vendor/xboxrecomp-support"))
-        from tools.xiso.xdvdfs import Xiso, XisoError
-        try:
-            with Xiso(str(image)) as disc:
-                entry = disc.find("default.xbe")
-                if entry is None or entry.is_dir or entry.size > 64 * 1024 * 1024:
-                    raise ValueError("The selected disc has no supported root default.xbe.")
-                content = disc.read(entry)
-        except XisoError as error:
-            raise ValueError(f"Cannot read the selected Xbox ISO: {error}") from error
+        content = read_default_xbe(image)
         if hashlib.sha256(content).hexdigest() != expected:
             raise ValueError("Wrong disc version for this project. No files were extracted.")
         if not check:

@@ -62,12 +62,19 @@ class Xiso:
     def __init__(self, path):
         self.path = path
         self._f = open(path, "rb")
-        self.base = self._find_base()
-        self._f.seek(self.base + 32 * SECTOR)
-        desc = self._f.read(SECTOR)
-        if not desc.startswith(MAGIC):
-            raise XisoError("no XDVDFS descriptor at base 0x%X" % self.base)
-        self.root_sector, self.root_size = struct.unpack_from("<II", desc, 0x14)
+        try:
+            self.base = self._find_base()
+            self._f.seek(self.base + 32 * SECTOR)
+            desc = self._f.read(SECTOR)
+            if len(desc) < 0x1C or not desc.startswith(MAGIC):
+                raise XisoError("invalid XDVDFS descriptor at base 0x%X" % self.base)
+            self.root_sector, self.root_size = struct.unpack_from("<II", desc, 0x14)
+            root_end = self.base + self.root_sector * SECTOR + self.root_size
+            if root_end > os.fstat(self._f.fileno()).st_size:
+                raise XisoError("truncated XDVDFS root directory")
+        except BaseException:
+            self._f.close()
+            raise
 
     def close(self):
         self._f.close()
