@@ -1,5 +1,7 @@
 /build/
 /assets/
+/ISO/*
+!/ISO/README.md
 /hdd*/
 *.iso
 *.xbe

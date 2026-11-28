@@ -64,7 +64,10 @@ def main():
                 raise ValueError('Unexpected capture slot link')
             prior.unlink()
     exe = ROOT / 'build/retail/Release/warriors_retail.exe'
-    image = ROOT / 'Warriors, The (USA).iso'
+    image = ROOT / 'ISO' / 'Warriors, The (USA).iso'
+    legacy_image = ROOT / image.name
+    if not image.is_file() and legacy_image.is_file():
+        image = legacy_image
     original = (image.stat().st_size, image.stat().st_mtime_ns)
     binary_hash = digest(exe)
     helper_paths = [Path(__file__), ROOT.parent / 'temp-recomp/tools/windows_memory.py']

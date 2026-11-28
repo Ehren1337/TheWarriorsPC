@@ -2,14 +2,16 @@
 setlocal EnableExtensions DisableDelayedExpansion
 set "WARRIORS_BUILD=%~dp0build\retail\Release"
 set "WARRIORS_EXE=%WARRIORS_BUILD%\warriors_retail.exe"
-set "WARRIORS_IMAGE=%~dp0Warriors, The (USA).iso"
+set "WARRIORS_IMAGE=%~dp0ISO\Warriors, The (USA).iso"
+if not exist "%WARRIORS_IMAGE%" if exist "%~dp0Warriors, The (USA).iso" set "WARRIORS_IMAGE=%~dp0Warriors, The (USA).iso"
 if not exist "%WARRIORS_EXE%" (
     echo The Warriors has not been built. See README.md.
     pause
     exit /b 1
 )
 if not exist "%WARRIORS_IMAGE%" (
-    echo The original USA disc image is missing.
+    echo The original USA game ISO is missing:
+    echo "%WARRIORS_IMAGE%"
     pause
     exit /b 1
 )
