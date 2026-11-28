@@ -8,13 +8,13 @@ The Warriors USA retail Xbox disc image.
 Use the matching shared temp-recomp development checkout at
 `../temp-recomp`, or set `TEMP_RECOMP_SDK` to its folder.
 
-1. Place your USA retail ISO at `ISO/Warriors, The (USA).iso`.
+1. Put your USA retail `.iso` directly in `ISO/`. Any filename works.
 2. Double-click **Build.bat**. The builder checks the required tools and asks for
    the ISO if it needs to extract the matching `default.xbe`.
 3. Run **Play The Warriors.bat**. The launcher reads the ISO directly.
 
 Run `Build.bat -CheckOnly -NoInstall` for a read-only requirements and
-input check. Add `-Image "ISO\Warriors, The (USA).iso"` on a fresh checkout.
+input check. Add `-Image "ISO\YourDisc.iso"` on a fresh checkout, using your ISO filename.
 
 See [current status](research/STATUS.md) for verified milestones.
 
