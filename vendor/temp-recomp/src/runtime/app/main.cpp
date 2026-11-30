@@ -39,6 +39,7 @@ SOFTWARE.
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <filesystem>
 #include <thread>
 #include <vector>
 
@@ -75,6 +76,42 @@ std::optional<uint32_t> g_benchmark_fps_cap;
 bool g_mode_changed = false;
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
 
+// Keep only the newest existing dump, so a new one leaves at most two. Dumps are
+// tens of MiB each and are never needed in bulk; unbounded growth wastes disk
+// space and SSD writes. Only regular *.dmp files directly inside the folder are
+// removed: subfolders and links are never followed, and a linked folder is
+// left alone entirely. Uses no heap allocation, since it runs inside a crash.
+void PruneCrashDumps(const std::filesystem::path& dir) {
+    const DWORD folder = GetFileAttributesW(dir.c_str());
+    if (folder == INVALID_FILE_ATTRIBUTES || !(folder & FILE_ATTRIBUTE_DIRECTORY) ||
+        (folder & FILE_ATTRIBUTE_REPARSE_POINT))
+        return;
+    wchar_t pattern[MAX_PATH], newest[MAX_PATH] = {}, victim[MAX_PATH];
+    if (swprintf(pattern, MAX_PATH, L"%ls\\*.dmp", dir.c_str()) < 0) return;
+    const auto removable = [](const WIN32_FIND_DATAW& f) {
+        return !(f.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+    };
+    WIN32_FIND_DATAW f;
+    FILETIME newest_time{};
+    HANDLE find = FindFirstFileW(pattern, &f);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (removable(f) && CompareFileTime(&f.ftLastWriteTime, &newest_time) >= 0) {
+            newest_time = f.ftLastWriteTime;
+            wcsncpy_s(newest, f.cFileName, _TRUNCATE);
+        }
+    } while (FindNextFileW(find, &f));
+    FindClose(find);
+    find = FindFirstFileW(pattern, &f);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (removable(f) && _wcsicmp(f.cFileName, newest) != 0 &&
+            swprintf(victim, MAX_PATH, L"%ls\\%ls", dir.c_str(), f.cFileName) > 0)
+            DeleteFileW(victim);
+    } while (FindNextFileW(find, &f));
+    FindClose(find);
+}
+
 // crash dump in CrashDumps beside the exe
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     // Ordinary dump behavior is unchanged.Optional bounded guest pages add
@@ -98,13 +135,18 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     }
     auto dir = ExeDir() / "CrashDumps";
     CreateDirectoryW(dir.c_str(), nullptr);
+    PruneCrashDumps(dir);
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t name[64];
     swprintf(name, 64, L"%ls.%04u.%02u.%02u_%02u.%02u.%02u.dmp", kGame.name, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
              t.wSecond);
     HANDLE f = CreateFileW((dir / name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return EXCEPTION_CONTINUE_SEARCH;
+    if (f == INVALID_HANDLE_VALUE) {
+        LOGE("crash: could not create dump %ls (error %lu)", name, GetLastError());
+        logx::Flush();
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     MINIDUMP_EXCEPTION_INFORMATION info{GetCurrentThreadId(), e, FALSE};
     MINIDUMP_CALLBACK_INFORMATION callback{GuestCrashMemory::Callback,&guest_pages};
     MINIDUMP_USER_STREAM stream{GuestCrashMemory::StreamType,sizeof(GuestCrashMemory::Metadata),const_cast<GuestCrashMemory::Metadata*>(&guest_pages.Info())};
@@ -115,6 +157,8 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
                       e ? &info : nullptr, guest_memory?&extra:nullptr, guest_memory?&callback:nullptr);
     const DWORD dump_error=written?ERROR_SUCCESS:GetLastError();
     CloseHandle(f);
+    // Always record the crash in the log; quiet logging writes its file on errors.
+    LOGE("crash dump %ls: written %u error %lu", name, unsigned(written), static_cast<unsigned long>(dump_error));
     if(guest_memory)LOGE("guest crash memory: requested_pages %u emitted_pages %u skipped_pages %u cap_bytes %u dump_written %u error %lu",
         guest_pages.Info().selected_count,guest_pages.Emitted(),guest_pages.Skipped(),GuestCrashMemory::MaxPages*GuestCrashMemory::PageBytes,unsigned(written),static_cast<unsigned long>(dump_error));
     logx::Flush();

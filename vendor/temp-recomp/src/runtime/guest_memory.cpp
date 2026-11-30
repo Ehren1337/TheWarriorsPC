@@ -933,7 +933,10 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
     const bool unrestricted = hi == kContiguousBase + kPhysicalSize - 1;
     uint32_t a = g_contig.Alloc(size, align, lo, hi, unrestricted);
     if (!a) {
-        LOGE("memory: contiguous allocation of %X bytes failed (%X..%X align %X), %llu KB in use", size, lowest, highest, align,
+        // A refused request is normal API behavior, not a runtime fault: some
+        // titles probe the largest available block by retrying smaller sizes.
+        // Report it (kept in diagnostic logs) instead of logging an error.
+        LOGR("memory: contiguous allocation of %X bytes failed (%X..%X align %X), %llu KB in use", size, lowest, highest, align,
              (unsigned long long)(g_contig.Used() >> 10));
         return 0;
     }

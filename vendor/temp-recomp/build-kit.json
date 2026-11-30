@@ -800,7 +800,7 @@
     "src/runtime/app/crash_guest_memory.h": "41ef14ecbc35afb94caac83af609aa22a09adbc43996c503fa006cc283ed1d8f",
     "src/runtime/app/game_files.cpp": "5b45aba27af782acf6c5c066bc7663bdf9cd52388cde03ff83ac42548a12c33d",
     "src/runtime/app/handover.cpp": "88613bc5558d80b7acfa0a028b73ebb4f63799d71a3be5e9a57701753a57bf2b",
-    "src/runtime/app/main.cpp": "fb623efebb4761ffde7685421af082092075eba8b4a114c4d7d9922e1f5a5331",
+    "src/runtime/app/main.cpp": "3a893e1021789e72a2a8c824f8c3d0b3164733d13484893c0ba93af939a7dfd2",
     "src/runtime/app/settings.cpp": "7a8e4a40a078dae4536f84a26175da25899801a2b6380c0a1eaf00dc07b8cc99",
     "src/runtime/app/splash.cpp": "7457a70a00204c1ac279bcf7965693fabbc5e28f245bea44b0906f4d7ed85b23",
     "src/runtime/app/system_info.cpp": "321cd94b5b6b2935189c94dea536b34f08844f8773452cb413af877a34bcaef4",
@@ -839,8 +839,8 @@
     "src/runtime/core/host_memory_writes.h": "e04cf803a3efd9398f4e2c586cde4affa50a86c49584dcce5ce4405aa8f6071d",
     "src/runtime/core/input.cpp": "3009a9b2b2bccd48f519bca341d9eeda1a98d44d18b484fab3d93866fd940ee8",
     "src/runtime/core/input.h": "bcb703ab038dbc573ee72afc0b454c4d800f8de3bd3001c8844a8ce62cd34ce3",
-    "src/runtime/core/log.cpp": "30f17a5d0d360fec36a1707f2e61d2fa6312709a9886452da47b9aa1cf6a0634",
-    "src/runtime/core/log.h": "090ca9808c5465d6f8da9d6da6906ac1f133755d02e294ff571147da0f18d9e5",
+    "src/runtime/core/log.cpp": "f24f94379fbc8638ccbb3a38db93b325cff1134c964662ac6ce90e92b1c13850",
+    "src/runtime/core/log.h": "d8f628e7fd77e3b2f48a1b06a0e398fcea6bf7672acf06994174b478b19c00eb",
     "src/runtime/core/profile.h": "265e9591d462bcaad345223a1d9374fa63d956d42664e0151ebce47d4f0d5276",
     "src/runtime/cpu/debug_service.cpp": "6752dd7518771d1d46374bc7444105544ca83bf6e092a6b6b2db137c442ff6bd",
     "src/runtime/cpu/debug_service.h": "20d93f496fd1993712b6ce7394163e0a0bf139bb781488b9597f88d842193c4c",
@@ -874,7 +874,7 @@
     "src/runtime/guest_kernel_memory.h": "20663c5f3e7e4d8c6e5e5554afb1fa1c3e16009eecd21aaa3532d83ca6e2cc43",
     "src/runtime/guest_kernel_start.cpp": "06abe61aaa8462ec554d7958eefe1675f7697ea67e44abdea2ef3528b0989381",
     "src/runtime/guest_kernel_start.h": "ae546fdd1bb924f198ac865c91fda7fa4bdbce44674517a2595413fc73e98847",
-    "src/runtime/guest_memory.cpp": "d40f0f8d43da8269baeef2623d7ca7d98e19fa8046fca6f2811498b7222737bd",
+    "src/runtime/guest_memory.cpp": "40177a1b3980cf981e7f1955a86465f0bf3d80cca776248fa939c3e09752558b",
     "src/runtime/guest_memory.h": "e173a0d50acd5093fdc4422dc1502a2d59073222c97f0db64e8b9cd34b98b23a",
     "src/runtime/guest_memory_layout.h": "4df922f83c3189dd638be7e4b1bfb1342fc2c1d4f0c14a03343c22a4153a8b43",
     "src/runtime/guest_physical_address.h": "e8c0887d20348ec980fa1a6eea6432888ffe79b4bb86f529a375c66fd9e6aa74",
@@ -3122,7 +3122,7 @@
     "README.md": "d3c7d458e64559be3cf1239db9332df61792fa19aa66e5f920b0e90d84cb5066"
   },
   "prebuilt_tools": false,
-  "source_revision": "639b0ca29e68d9f74ac958c2eb39c2f8156a285c",
+  "source_revision": "5ffa2c0aafec5044cbe3d3b18976a9626c15d14d",
   "source_mode": "committed",
   "scope": "Build inputs only; no game assets or compatibility certification."
 }
