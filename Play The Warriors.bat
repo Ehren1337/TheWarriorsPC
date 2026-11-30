@@ -30,7 +30,9 @@ set "TEMP_RECOMP_ASSETS=%WARRIORS_IMAGE%"
 set "TEMP_RECOMP_SHADER_CACHE_DIR=%~dp0build\retail\shader-cache"
 pushd "%WARRIORS_BUILD%"
 if errorlevel 1 exit /b 1
-"%WARRIORS_EXE%" --instance 8 %* > "user-play-console.log" 2>&1
+rem Normal play uses the default Xbox drive folder build\retail\Release\hdd.
+rem Numbered hdd2..hdd8 folders belong to test copies started with --instance.
+"%WARRIORS_EXE%" %* > "user-play-console.log" 2>&1
 set "WARRIORS_RESULT=%ERRORLEVEL%"
 popd
 if not "%WARRIORS_RESULT%"=="0" (
