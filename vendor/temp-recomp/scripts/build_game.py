@@ -236,23 +236,6 @@ def build_jobs(environ=os.environ, threads=None, memory=None):
     return max(MIN_JOBS, min(threads - 1, by_memory))
 
 
-def forget_moved_cache(work):
-    """CMake refuses a cache made in another folder, as after the game project was moved. Only that one file goes:
-    the build folder also holds the player's saves and settings."""
-    cache = work / "CMakeCache.txt"
-    if not cache.is_file():
-        return False
-    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("CMAKE_CACHEFILE_DIR:"):
-            made_in = Path(line.split("=", 1)[1])
-            if made_in.is_dir() and made_in.resolve() == work.resolve():
-                return False
-            print(f"This build folder was set up at {made_in}; setting it up again here (a full build).", flush=True)
-            cache.unlink()
-            return True
-    return False
-
-
 def live(command, cwd):
     print("\n> " + subprocess.list2cmdline([str(x) for x in command]), flush=True)
     subprocess.run([str(x) for x in command], cwd=cwd, check=True)
@@ -293,7 +276,7 @@ def main(argv=None):
             write_if_changed(manifest, json.dumps({"schema": 1, "images": images}, indent=2) + "\n")
             if images:
                 print("Other programs on the disc: " + ", ".join(i["disc_path"] for i in images), flush=True)
-            forget_moved_cache(work)
+            xbox_pipeline.forget_moved_cache(work)
             live(["cmake", "-S", project / "native", "-B", work, "-G", "Ninja",
                   "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++",
                   "-DTEMP_RECOMP_DIR=" + str(ROOT), "-DTEMP_RECOMP_DISC_IMAGES=" + manifest.as_posix(), *options],

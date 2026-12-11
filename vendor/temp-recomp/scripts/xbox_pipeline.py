@@ -55,8 +55,26 @@ def tool(root, name, env=None):
     return path
 
 
+def forget_moved_cache(work):
+    """CMake refuses a cache made in another folder, as after a game project or the SDK was moved. Only that one
+    file goes: a game's build folder also holds the player's saves and settings, the tool folder its bundled tools."""
+    cache = work / "CMakeCache.txt"
+    if not cache.is_file():
+        return False
+    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("CMAKE_CACHEFILE_DIR:"):
+            made_in = Path(line.split("=", 1)[1])
+            if made_in.is_dir() and made_in.resolve() == work.resolve():
+                return False
+            print(f"This build folder was set up at {made_in}; setting it up again here (a full build).", flush=True)
+            cache.unlink()
+            return True
+    return False
+
+
 def build(root, env, check=False):
     from xbox_tool_inputs import source_inputs, source_fingerprint, record_build
+    forget_moved_cache(root / "build/xbox-tools")
     inputs = source_inputs(root)
     fingerprint = source_fingerprint(inputs)
     env = dict(env, TEMP_XBOX_SOURCE_FINGERPRINT=fingerprint)

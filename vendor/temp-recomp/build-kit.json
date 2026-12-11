@@ -48,10 +48,10 @@
     "cmake/XboxSourceDependencies.cmake": "1e06467f88eb8db892ef28d3dff3e12449b56b5426724d8cde06ba0fcf05a4a0",
     "cmake/ZstdChunks.cmake": "f7f310628b16cedd3f03e87930d20dc26f9a9ea333b6ed165c5725e7274f53d6",
     "scripts/build_game.ps1": "786e6e7e826d6650f618d7a4ddb843a1a650066a52b3c7c1f5aa889f0e16cf4d",
-    "scripts/build_game.py": "379293d6888d7be841436ce53a32215e2556b63aceaedf02351202965457f4b3",
+    "scripts/build_game.py": "064f078df144d1334c5a8a7cdca949f3dfe016072721b1a40e8dd634b1ad21c9",
     "scripts/build_xbox_tools.bat": "78e8071003bf3c75fcc8a43761d77180298338b46e6b36da25429f157cebb2a8",
     "scripts/temp_recomp.py": "5a079cd634fb1c40694abebc55eb55a5a2dfe5d043542800c5a576ccc037e7f6",
-    "scripts/xbox_pipeline.py": "24d181204d0ce62fea620cef9c76f70ccaa5e3eab7b326baf25e50ffb2ad0378",
+    "scripts/xbox_pipeline.py": "18d9beccf9278be945f835d062d7dc02d59e10b42636e88c15fc0771e212ebfe",
     "scripts/xbox_tool_inputs.py": "8c3854171950e9ffbcfb7a905e2d29d890a59ea58a9f9fee2300429baf9cee8f",
     "src/adapters/__init__.py": "4a8915728c43279f7b15ce8fa8ba54a8ce52ed556824179222617e9163d8e063",
     "src/adapters/registry.py": "26cde31a2a86bf62bd86d64a7c6b700d5bec735a4c5c13fb6100b09345fcfe2a",
@@ -3119,7 +3119,7 @@
     "README.md": "baec6b509fc44e1a5810d6d49e4fa279586a6e2ac9039642e6380f1c41872cd6"
   },
   "prebuilt_tools": false,
-  "source_revision": "af1fc5eccec86311884b532791a8d8af3e559c26",
+  "source_revision": "172b05f1c90072cfecac2cf08f79b38d223d450a",
   "source_mode": "committed",
   "scope": "Build inputs only; no game assets or compatibility certification."
 }
