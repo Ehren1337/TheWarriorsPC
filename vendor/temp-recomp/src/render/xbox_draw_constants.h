@@ -30,7 +30,7 @@ namespace gpu {
 
 // the constant buffer layout both stages share, register b1
 struct DrawConstants {
-    float surf[4];      // target width, height, 1 / depth scale, 0
+    float surf[4];      // target width, height, 1 / depth scale, first host pixel center in console pixels (f24 rhw: frame offset)
     float fog[4];       // start, end, density, mode
     float fog_color[4];
     float misc[4];      // alpha ref, alpha func, shadow func, specular
@@ -51,10 +51,19 @@ struct DrawConstants {
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float native_eye[4]; // optional native reflection suffix; old shader layout stays unchanged
     float native_f24[4]; // raw offset, logical/native derivative scales, slope factor
+    // Optional fixed function vertex blending suffix, declared only by shaders that blend: world 1-3 times view, their
+    // normal matrices, and projection with the viewport (wv and wvn above are world 0's).
+    float wvb[3][16];
+    float wvnb[3][16];
+    float pv[16];
 };
 
 inline constexpr uint32_t kDrawConstantsBaseBytes=offsetof(DrawConstants,native_eye);
-static_assert(kDrawConstantsBaseBytes==2080&&offsetof(DrawConstants,native_f24)==2096&&sizeof(DrawConstants)==2112);
-static_assert(((kDrawConstantsBaseBytes+255)&~255u)==((sizeof(DrawConstants)+255)&~255u));
+// The cbuffer sizes a shader can declare: the base, with native_eye, with native_f24 too, and with the blend suffix.
+inline constexpr uint32_t kDrawConstantsLayouts[]={kDrawConstantsBaseBytes,uint32_t(offsetof(DrawConstants,native_f24)),
+    uint32_t(offsetof(DrawConstants,wvb)),uint32_t(sizeof(DrawConstants))};
+static_assert(kDrawConstantsBaseBytes==2080&&offsetof(DrawConstants,native_f24)==2096&&offsetof(DrawConstants,wvb)==2112);
+// Only shaders that blend reach the last 256 byte block; the others' reflected prefix keeps their upload where it was.
+static_assert(sizeof(DrawConstants)==2560&&((offsetof(DrawConstants,wvb)+255)&~255u)==((kDrawConstantsBaseBytes+255)&~255u));
 
 } // namespace gpu

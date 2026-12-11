@@ -24,6 +24,7 @@ SOFTWARE.
 // Carried forward from runtime/xdk/d3d8.cpp.
 #pragma once
 
+#include "../../runtime/frame_pause.h"
 #include "../../runtime/native_refresh_deadline.h"
 
 #include <algorithm>
@@ -65,8 +66,18 @@ void RunNativeVerticalBlank(std::stop_token stop, Host& host) {
     NativeRefreshDeadline refresh_deadline(stop);
     auto next = clock::now();
     while (!stop.stop_requested()) {
-        next = (std::max)(next + std::chrono::microseconds(16667), clock::now());
+        if (temp_recomp::FramePause::Held()) {
+            // paused for a capture: no blanks count while the title stands still
+            temp_recomp::FramePause::WaitWhileHeld([&] { return stop.stop_requested(); });
+            if (stop.stop_requested()) return;
+            next = clock::now();
+        }
+        std::chrono::nanoseconds period = std::chrono::microseconds(16667);
+        if constexpr (requires { host.Period(); }) period = host.Period();
+        next = (std::max)(next + period, clock::now());
+        if constexpr (requires { host.Correction(next); }) next += host.Correction(next);
         if (!refresh_deadline.WaitUntil(next) || stop.stop_requested()) return;
+        if constexpr (requires { host.Blank(next); }) host.Blank(next);
         [[maybe_unused]] const auto executing = host.EnterGuestExecution();
         const uint32_t count = host.ReadCount() + 1;
         const uint32_t swaps = host.ReadSwaps();

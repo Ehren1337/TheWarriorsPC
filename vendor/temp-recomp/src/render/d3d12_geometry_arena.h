@@ -116,20 +116,16 @@ public:
         if (!bytes || bytes > SIZE_MAX - (alignment - 1))
             throw std::length_error("Native producer geometry budget");
 
-        Reservation result;
         for (auto it = available_.begin(); it != available_.end();) {
             auto arena = it->lock();
             if (!arena) {
                 it = available_.erase(it);
                 continue;
             }
+            if (auto slice = arena->ranges->Reserve(bytes))
+                return {std::move(arena), std::move(slice)};
             ++it;
-            if (!result.slice) {
-                if (auto slice = arena->ranges->Reserve(bytes))
-                    result = {std::move(arena), std::move(slice)};
-            }
         }
-        if (result.slice) return result;
 
         const auto capacity = std::max(minimum, (bytes + alignment - 1) & ~(alignment - 1));
         auto arena = std::make_shared<D3D12GeometryArena>(capacity);

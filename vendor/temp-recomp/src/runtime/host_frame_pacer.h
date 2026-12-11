@@ -44,22 +44,24 @@ public:
     HostFramePacer&operator=(const HostFramePacer&)=delete;
     auto Target()const noexcept{return next_;}
     bool TimerReady()const noexcept{return services_.TimerReady();}
-    void Pace(uint32_t cap,bool low_cpu){
+    // flip: not before this time, the flip the console would show this frame at (none: the epoch)
+    void Pace(uint32_t cap,typename Services::Clock::time_point flip={}){
         const auto now=services_.Now();
         if(!cap){next_=now;return;}
         const auto period=std::chrono::nanoseconds(1000000000ull/cap);
         next_+=period;
         if(next_<now-period)next_=now;
-        bool reference=!low_cpu;
-        if(low_cpu){
-            constexpr auto tail=std::chrono::microseconds(400);
-            for(;;){
-                const auto remaining=std::chrono::duration_cast<std::chrono::nanoseconds>(next_-services_.Now());
-                if(remaining<=tail)break;
-                if(!services_.TimerWait(remaining-tail)){reference=true;break;}
-            }
+        if(flip>next_)next_=flip;
+        // Wait on the high-resolution timer until a short tail; if the timer is
+        // unavailable or fails, fall back to the original sleep loop.
+        bool fallback=false;
+        constexpr auto tail=std::chrono::microseconds(400);
+        for(;;){
+            const auto remaining=std::chrono::duration_cast<std::chrono::nanoseconds>(next_-services_.Now());
+            if(remaining<=tail)break;
+            if(!services_.TimerWait(remaining-tail)){fallback=true;break;}
         }
-        if(reference)while(services_.Now()+std::chrono::milliseconds(2)<next_)services_.SleepOne();
+        if(fallback)while(services_.Now()+std::chrono::milliseconds(2)<next_)services_.SleepOne();
         while(services_.Now()<next_)services_.YieldThread();
     }
 };

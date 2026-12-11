@@ -17,7 +17,7 @@ if not exist "%WARRIORS_IMAGE%" (
     pause
     exit /b 1
 )
-tasklist /FI "IMAGENAME eq warriors_retail.exe" /NH 2>nul | find /I "warriors_retail.exe" >nul
+tasklist /FI "IMAGENAME eq warriors_retail.exe" /NH 2>nul | "%SystemRoot%\System32\find.exe" /I "warriors_retail.exe" >nul
 if not errorlevel 1 (
     echo The Warriors is already running.
     pause
@@ -26,6 +26,8 @@ if not errorlevel 1 (
 for %%P in (TEMP_RECOMP_ XBE_ URBZ_ TRACY_) do (
     for /f "tokens=1 delims==" %%V in ('set %%P 2^>nul') do set "%%V="
 )
+rem Esc pauses. Insert saves a frame for a bug report, about 40 MB, in the captures folder here.
+set "XBE_CAPTURE_DIR=%~dp0captures"
 set "TEMP_RECOMP_ASSETS=%WARRIORS_IMAGE%"
 set "TEMP_RECOMP_SHADER_CACHE_DIR=%~dp0build\retail\shader-cache"
 pushd "%WARRIORS_BUILD%"

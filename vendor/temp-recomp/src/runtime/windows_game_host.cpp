@@ -1,4 +1,4 @@
-// Adapted from the project's XboxXBERecomp Win32 entry point. See vendor/xbox-xbe-recomp/LICENSE.
+// Adapted from the project's XboxXBERecomp Win32 entry point. See vendor/licenses/XboxXBERecomp/LICENSE.
 #include "windows_game_host.h"
 
 #include <timeapi.h>

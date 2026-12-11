@@ -9,8 +9,10 @@
 namespace temp_recomp {
 
 inline constexpr bool PreferTwoDisplayBuffers(bool host_paces, UINT fps_cap, bool windowed,
-                                              bool vsync, bool allow_tearing) noexcept {
-    return host_paces && fps_cap && fps_cap <= 60 && windowed && !vsync && allow_tearing;
+                                              bool vsync, bool allow_tearing,
+                                              bool allow_vsync = false) noexcept {
+    return host_paces && fps_cap && fps_cap <= 60 && windowed && allow_tearing &&
+           (!vsync || allow_vsync);
 }
 
 // Presentation surfaces are indexed by DXGI. Command allocators, uploads,

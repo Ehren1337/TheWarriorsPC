@@ -25,10 +25,6 @@ SOFTWARE.
 // Optional fixed-State experiment. Ordinary rendering never enters this path.
 void D3D12Backend::BenchmarkNativeRecording(temp_recomp::NativeRecording&recording,uint32_t first,
     const std::vector<std::shared_ptr<const temp_recomp::TargetSnapshot>>&expected,std::ostream&out){
-    if(const char*policy=std::getenv("TEMP_RECOMP_NATIVE_REPLAY_POLICY");policy&&*policy){
-        if(std::strcmp(policy,"history"))throw std::invalid_argument("TEMP_RECOMP_NATIVE_REPLAY_POLICY must be history or unset");
-        BenchmarkNativeDescriptors(recording,first,expected,out);return;
-    }
     struct Row{unsigned pair,ordinal;bool packed,warmup;double cpu_submit=0,cpu_complete=0,gpu=0;uint64_t gpu_begin=0,gpu_end=0,spills=0,submissions=0,shader_misses=0,pso_misses=0,compared=0,different=0,upload_used=0,arena_capacity=0;};
     std::vector<Row>rows;rows.reserve(22);std::string error;const auto initial_capacity=CurrentFrame().capacity;
     temp_recomp::D3D12BatchTimers timers;
@@ -42,7 +38,7 @@ void D3D12Backend::BenchmarkNativeRecording(temp_recomp::NativeRecording&recordi
     };
     struct Restore{bool&value;bool saved;~Restore(){value=saved;}}restore{full_vertex_constant_reference_,full_vertex_constant_reference_};
     try{
-        if(!packed_vertex_constants_||ext_||g_shader_hooks||PerfTimingOn()||gpu_timers_||tracing())
+        if(ext_||g_shader_hooks||PerfTimingOn()||gpu_timers_||tracing())
             throw std::logic_error("Replay benchmark requires packing support,unextended shaders,and CPU/Tracy timing off");
         if(FAILED(timers.Initialize(dev_.Get(),queue_.Get(),fence_.Get())))throw std::runtime_error("Replay GPU timers unavailable");
         for(unsigned pair=0;pair<11;++pair)for(unsigned ordinal=0;ordinal<2;++ordinal){

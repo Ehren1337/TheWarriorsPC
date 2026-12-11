@@ -28,6 +28,7 @@ SOFTWARE.
 #include <mutex>
 #include <span>
 #include "guest_call_execution.h"
+#include "guest_coroutines.h"
 #include "guest_time.h"
 #include <unordered_set>
 #include <vector>
@@ -48,6 +49,10 @@ SOFTWARE.
 #include <x86intrin.h>
 #endif
 
+#if TEMP_RECOMP_SPLIT_FUNCTION_MAP
+extern const temp_recomp::GeneratedFunctionMap<X86Func*> X86GeneratedFunctionMap;
+#endif
+
 namespace {
 
 temp_recomp::GuestDispatchIndex<X86Func*> g_guest_dispatch;
@@ -60,22 +65,36 @@ temp_recomp::HostThunkTable<X86Func*> g_host_thunks;
 namespace dispatch {
 
 void Init() {
-    const char* compact = std::getenv("TEMP_RECOMP_COMPACT_DISPATCH");
-    const bool use_compact = !compact || std::strcmp(compact, "1") == 0;
-    size_t functions = 0;
-    while (X86FuncMappings[functions].host) ++functions;
     size_t continuations = 0;
     while (X86Continuations[continuations]) ++continuations;
+#if TEMP_RECOMP_SPLIT_FUNCTION_MAP
+    const size_t functions = X86GeneratedFunctionMap.functions.size();
+    g_guest_dispatch.ResetGenerated(X86CodeBase, X86CodeEnd, X86GeneratedFunctionMap,
+        std::span(X86Continuations, continuations));
+#else
+    size_t functions = 0;
+    while (X86FuncMappings[functions].host) ++functions;
     g_guest_dispatch.Reset(X86CodeBase, X86CodeEnd,
         std::span(X86FuncMappings, functions),
-        std::span(X86Continuations, continuations), use_compact);
-    LOGI("dispatch storage: %s table %zu bytes, %zu mapped functions",
-         use_compact ? "compact" : "dense", g_guest_dispatch.FunctionStorageBytes(), functions);
+        std::span(X86Continuations, continuations), true);
+#endif
+    LOGI("dispatch storage: compact table %zu bytes, %zu mapped functions",
+         g_guest_dispatch.FunctionStorageBytes(), functions);
     LOGI("dispatch: %zu functions over %08X..%08X", functions, X86CodeBase, X86CodeEnd);
 }
 
 X86Func* Find(uint32_t guest) {
     return g_guest_dispatch.Find(guest);
+}
+
+std::vector<X86Func*> HostFunctions() {
+    std::vector<X86Func*> functions;
+#if TEMP_RECOMP_SPLIT_FUNCTION_MAP
+    functions.assign(X86GeneratedFunctionMap.functions.begin(), X86GeneratedFunctionMap.functions.end());
+#else
+    for (auto* mapping = X86FuncMappings; mapping->host; ++mapping) functions.push_back(mapping->host);
+#endif
+    return functions;
 }
 
 uint32_t HostThunk(X86Func* fn) { return g_host_thunks.Register(fn); }
@@ -92,6 +111,28 @@ void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target) {
             LOGE("add 0x%X to [functions] in the image's config/*.toml and rebuild", target);
             x86_trap(ctx, ret, "indirect call to unknown code");
         });
+}
+
+namespace {
+thread_local temp_recomp::GuestCoroutines t_coroutines;
+}
+
+void x86_coroutine_call(X86Context& ctx, uint8_t* base, uint32_t target) {
+    t_coroutines.Start(ctx, base, target, x86_icall);
+}
+
+void x86_coroutine_point(X86Context& ctx, uint32_t continuation) { t_coroutines.Point(ctx, continuation); }
+
+void x86_switch_ret(X86Context& ctx, uint8_t* base, uint32_t bytes) {
+    const uint32_t target = X86_MEM32(ctx.esp), esp = ctx.esp + 4 + bytes;
+    if (!g_guest_dispatch.IsContinuation(target)) {
+        ctx.esp = esp;
+        return;
+    }
+    t_coroutines.Transfer(ctx, base, target, esp, [](X86Context& ctx, uint8_t* base, const X86Resume& r) {
+        if (!g_guest_dispatch.Find(r.target)) x86_trap(ctx, r.target, "coroutine return to code that is no continuation");
+        x86_resume(ctx, base, r);
+    });
 }
 
 void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r) {
@@ -136,6 +177,7 @@ bool ExportMatches(uint32_t ordinal, KernelFn function) { return g_exports.Match
 bool HasExport(uint32_t ordinal) { return g_exports.HasExport(ordinal); }
 
 uint32_t CallGuest(X86Context& ctx, uint32_t fn, const uint32_t* args, size_t count) {
+    if (auto* gate = temp_recomp::GuestCpuGate::Active()) [[unlikely]] gate->call_guest();
 #if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
     [[maybe_unused]] const auto executing = guest_execution::Enter();
 #endif

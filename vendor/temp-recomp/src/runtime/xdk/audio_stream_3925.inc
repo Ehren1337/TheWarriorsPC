@@ -129,9 +129,9 @@ X86_FUNC(GUEST(TEMP_DSoundStreamDestroy)) {
         body;return 0; \
     }
 OLD_VOICE_METHOD(Frequency,2, const auto hz=a[1]?a[1]:voice->rate;voice->freq=kernel::CallGuest(ctx,SYM(TEMP_DSoundFrequencyPitch),&hz,1);voice->pitch_mode=true)
-OLD_VOICE_METHOD(Volume,2, voice->volume_mb=int32_t(a[1]))
-OLD_VOICE_METHOD(Headroom,2, voice->headroom_mb=a[1])
+OLD_VOICE_METHOD(Volume,2, voice->volume_mb=int32_t(a[1]);PublishGpSpatialVolume(ctx,*voice))
+OLD_VOICE_METHOD(Headroom,2, voice->headroom_mb=a[1];PublishGpSpatialVolume(ctx,*voice))
 OLD_VOICE_METHOD(MixBins,2, SetBufferBins3925(*voice,a[1]))
-OLD_VOICE_METHOD(MixBinVolumes,3, SetBufferBinVolumes3925(*voice,a[1],a[2]))
+OLD_VOICE_METHOD(MixBinVolumes,3, SetBufferBinVolumes3925(*voice,a[1],a[2]);PublishGpSpatialVolume(ctx,*voice))
 #undef OLD_VOICE_METHOD
 #endif

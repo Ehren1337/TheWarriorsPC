@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // From the project's modified XboxXBERecomp recompiler. See LICENSE.
 
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 
@@ -32,6 +33,96 @@ static int MmIndex(const ZydisDecodedOperand& o) {
     if (o.type == ZYDIS_OPERAND_TYPE_REGISTER && o.reg.value >= ZYDIS_REGISTER_MM0 && o.reg.value <= ZYDIS_REGISTER_MM7)
         return int(o.reg.value - ZYDIS_REGISTER_MM0);
     return -1;
+}
+
+static bool X87Memory32(const ZydisDecodedInstruction& instruction, const ZydisDecodedOperand& operand) {
+    return instruction.address_width == 32 && instruction.operand_count_visible == 1 &&
+        operand.type == ZYDIS_OPERAND_TYPE_MEMORY && operand.size == 32 &&
+        (operand.mem.segment == ZYDIS_REGISTER_DS || operand.mem.segment == ZYDIS_REGISTER_SS);
+}
+
+CodeGen::X87FloatCopies CodeGen::PlanX87FloatCopies(uint32_t entry, const std::vector<uint32_t>& body) const {
+    X87FloatCopies copies;
+    // Mirror the model's eight slots relative to entry TOP. Only copies of
+    // unchanged, once-read m32 values qualify. All actual stack effects remain.
+    std::array<std::optional<uint32_t>, 8> sources{};
+    unsigned top = 0;
+    uint32_t next = entry;
+    for (uint32_t at : body) {
+        const auto* flow = an_.InsnAt(at);
+        if (at != next || !flow || (at != entry && an_.functions.contains(at)) ||
+            an_.continuations.contains(at) || an_.cfg.hooks.contains(at)) return {};
+        ZydisDecodedInstruction in{};
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        if (!an_.Decode(at, in, ops) || in.address_width != 32 || (in.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED))
+            return {};
+        if (flow->flow == Flow::Ret && in.mnemonic == ZYDIS_MNEMONIC_RET && at == body.back()) break;
+        if (flow->flow != Flow::Normal || at == body.back()) return {};
+        next = at + in.length;
+
+        switch (in.mnemonic) {
+        case ZYDIS_MNEMONIC_FLD:
+            if (!X87Memory32(in, ops[0])) return {};
+            top = (top + 7) & 7;
+            sources[top] = at;
+            break;
+        case ZYDIS_MNEMONIC_FST:
+        case ZYDIS_MNEMONIC_FSTP:
+            if (!X87Memory32(in, ops[0])) return {};
+            if (sources[top]) {
+                copies.loads.insert(*sources[top]);
+                copies.stores.emplace(at, *sources[top]);
+            }
+            if (in.mnemonic == ZYDIS_MNEMONIC_FSTP) top = (top + 1) & 7;
+            break;
+        case ZYDIS_MNEMONIC_MOV:
+        case ZYDIS_MNEMONIC_LEA:
+        case ZYDIS_MNEMONIC_PUSH:
+        case ZYDIS_MNEMONIC_POP:
+        case ZYDIS_MNEMONIC_NOP:
+            for (unsigned i = 0; i < in.operand_count_visible; ++i) {
+                const auto& operand = ops[i];
+                if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    operand.mem.segment != ZYDIS_REGISTER_DS && operand.mem.segment != ZYDIS_REGISTER_SS) return {};
+                if (operand.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const auto type = ZydisRegisterGetClass(operand.reg.value);
+                    if (type != ZYDIS_REGCLASS_GPR8 && type != ZYDIS_REGCLASS_GPR16 &&
+                        type != ZYDIS_REGCLASS_GPR32) return {};
+                }
+            }
+            break;
+        default:
+            return {};
+        }
+    }
+    // Keep the existing adjacent-pair emitter for small cases.
+    if (copies.stores.size() < 2) return {};
+    return copies;
+}
+
+bool CodeGen::EmitX87FloatCopy(const ZydisDecodedInstruction& load, const ZydisDecodedOperand* source,
+                               uint32_t store_va, uint32_t following_va) {
+    if (load.mnemonic != ZYDIS_MNEMONIC_FLD || !X87Memory32(load, source[0])) return false;
+    ZydisDecodedInstruction store{};
+    ZydisDecodedOperand target[ZYDIS_MAX_OPERAND_COUNT]{};
+    if (!an_.Decode(store_va, store, target) || store.mnemonic != ZYDIS_MNEMONIC_FSTP ||
+        !X87Memory32(store, target[0]) || following_va <= store_va || store_va + store.length != following_va)
+        return false;
+
+    // Publish the guest push before the original store, including when that
+    // memory access faults. The pop still follows the completed store.
+    Line(F("	{ const uint32_t x87_copy = X86_MEM32(%s); x87_push(ctx, x87_load32(x87_copy));",
+           AddrExpr(source[0]).c_str()));
+    Line("	// " + F("%08X ", store_va) + Text(store_va, store, target));
+    Line(F("	  X86_MEM32(%s) = x87_store_loaded32(ctx, x87_copy); X86_BARRIER(); x87_pop(ctx); }",
+           AddrExpr(target[0]).c_str()));
+    insn_count_ += 2;
+    const auto preserves_flags = [](const ZydisDecodedInstruction& instruction) {
+        const auto* flags = instruction.cpu_flags;
+        return flags && !(flags->modified | flags->set_0 | flags->set_1 | flags->undefined);
+    };
+    if (!preserves_flags(load) || !preserves_flags(store)) pending_.valid = false;
+    return true;
 }
 
 bool CodeGen::EmitX87(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops) {
@@ -102,7 +193,10 @@ bool CodeGen::EmitX87(uint32_t va, const ZydisDecodedInstruction& in, const Zydi
 
     switch (m) {
         case ZYDIS_MNEMONIC_FLD:
-            if (mi >= 0) emit("x87_push(ctx, " + fmem(ops[mi]) + ");");
+            if (x87_float_copies_.loads.contains(va)) {
+                Line(F("\tconst uint32_t x87_raw_%08X = X86_MEM32(%s);", va, AddrExpr(ops[mi]).c_str()));
+                Line(F("\tx87_push(ctx, x87_load32(x87_raw_%08X));", va));
+            } else if (mi >= 0) emit("x87_push(ctx, " + fmem(ops[mi]) + ");");
             else emit(F("double v = %s; x87_push(ctx, v);", st(StIndex(ops[0])).c_str()));
             return true;
         case ZYDIS_MNEMONIC_FILD:
@@ -113,7 +207,10 @@ bool CodeGen::EmitX87(uint32_t va, const ZydisDecodedInstruction& in, const Zydi
             const char* pop = m == ZYDIS_MNEMONIC_FSTP ? " x87_pop(ctx);" : "";
             if (mi >= 0) {
                 auto& o = ops[mi];
-                if (o.size == 32) emit(F("X86_MEM32(ea) = x87_store32(ctx, X87_ST(0));%s", pop));
+                if (const auto load = x87_float_copies_.stores.find(va); load != x87_float_copies_.stores.end())
+                    emit(F("X86_MEM32(ea) = x87_store_loaded32(ctx, x87_raw_%08X);%s",
+                           load->second, m == ZYDIS_MNEMONIC_FSTP ? " X86_BARRIER(); x87_pop(ctx);" : ""));
+                else if (o.size == 32) emit(F("X86_MEM32(ea) = x87_store32(ctx, X87_ST(0));%s", pop));
                 else if (o.size == 64) emit(F("X86_MEMF64(ea) = X87_ST(0);%s", pop));
                 else emit(F("x87_store80(X86_PTR(uint8_t, ea), X87_ST(0));%s", pop));
             } else {
@@ -131,7 +228,26 @@ bool CodeGen::EmitX87(uint32_t va, const ZydisDecodedInstruction& in, const Zydi
             std::string pre = m == ZYDIS_MNEMONIC_FISTTP ? "uint16_t cw = ctx.fcw; ctx.fcw |= 0xC00; " : "";
             std::string post = m == ZYDIS_MNEMONIC_FISTTP ? " ctx.fcw = cw;" : "";
             if (o.size == 16) emit(pre + "X86_MEM16(ea) = (uint16_t)x87_to_i16(ctx, " + v + ");" + post + pop);
-            else if (o.size == 64) emit(pre + "X86_MEM64(ea) = (uint64_t)x87_to_i64(ctx, " + v + ");" + post + pop);
+            else if (o.size == 64) {
+                const char* convert = "x87_to_i64";
+                const uint32_t next = va + in.length;
+                if (m == ZYDIS_MNEMONIC_FISTP && in.address_width == 32 &&
+                    o.mem.segment == ZYDIS_REGISTER_SS && o.mem.index == ZYDIS_REGISTER_NONE &&
+                    (o.mem.base == ZYDIS_REGISTER_ESP || o.mem.base == ZYDIS_REGISTER_EBP) &&
+                    next > va && body_set_.contains(next) && !labels_.contains(next)) {
+                    ZydisDecodedInstruction reload{};
+                    ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]{};
+                    if (an_.Decode(next, reload, operands) && reload.mnemonic == ZYDIS_MNEMONIC_FILD &&
+                        reload.address_width == 32 && reload.operand_count_visible == 1 &&
+                        operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY && operands[0].size == 64) {
+                        const auto& source = operands[0].mem;
+                        if (source.segment == o.mem.segment && source.base == o.mem.base &&
+                            source.index == o.mem.index && source.disp.value == o.mem.disp.value)
+                            convert = "x87_to_i64_before_reload";
+                    }
+                }
+                emit(pre + "X86_MEM64(ea) = (uint64_t)" + convert + "(ctx, " + v + ");" + post + pop);
+            }
             else emit(pre + "X86_MEM32(ea) = (uint32_t)x87_to_i32(ctx, " + v + ");" + post + pop);
             return true;
         }

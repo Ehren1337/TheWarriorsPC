@@ -1,4 +1,4 @@
-// Adapted from the project's XboxXBERecomp memory manager. See vendor/xbox-xbe-recomp/LICENSE.
+// Adapted from the project's XboxXBERecomp memory manager. See vendor/licenses/XboxXBERecomp/LICENSE.
 #pragma once
 
 #include "address_ranges.h"

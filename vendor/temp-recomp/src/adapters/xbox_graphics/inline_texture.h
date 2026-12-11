@@ -76,7 +76,6 @@ class InlineTextureRecord;
 struct ObserveInlineAllocation {
     std::shared_ptr<const temp_recomp::PhysicalAllocationLifetime>
     operator()(uint32_t address, std::span<const uint8_t> bytes) const {
-        if (!temp_recomp::ReleasedInlineTexturesEnabled()) return {};
         const auto observer = temp_recomp::physical_allocation_observer.load(std::memory_order_acquire);
         return observer ? observer(address, bytes.data(), bytes.size()) : nullptr;
     }
@@ -151,6 +150,13 @@ class InlineTextureRecord final {
         }
         std::shared_ptr<const gpu::PaletteVersion>ResourcePalette()const override{return owner_.residency_?owner_.residency_->palette:owner_.palette_hint_.lock();}
         std::shared_ptr<const gpu::ImageResource>Resource()const override{return owner_.resource_;}
+        BorrowedBinding BorrowResourceBinding() const noexcept override {
+            if (!owner_.resource_) return {};
+            // A GPU-only record owns an immutable resource and the metadata
+            // with its original palette. PublishResource only updates the
+            // weak reuse lookup, leaving these two owners intact.
+            return {owner_.resource_.get(), owner_.residency_->palette.get()};
+        }
         void PublishResource(std::shared_ptr<const gpu::ImageResource>resource)const override{
             if(WantsResource())owner_.residency_->resource.store(resource,std::memory_order_release);
         }
@@ -169,8 +175,7 @@ class InlineTextureRecord final {
                                               bool palette){
         TEMP_XBE_ZONE("Native texture snapshot allocation/copy");
         // Guaranteed prvalue elision: construct the member's existing storage.
-        const bool exact=palette&&allocation&&bytes.size()>=32768&&bytes.size()<=384*1024&&
-                         gpu::AllowExactPaletteSnapshotReuse();
+        const bool exact=palette&&allocation&&bytes.size()>=32768&&bytes.size()<=384*1024;
         return gpu::SnapshotStorage(bytes,allocation,exact);
     }
 public:
@@ -280,6 +285,9 @@ class InlineTextureBindings {
         }
     };
     uint8_t images_=0,palettes_=0,controls_=0;
+    static constexpr uint32_t kControlAlphaKill = 1u << 2;
+    uint8_t alpha_kill_written_ = 0;
+    uint8_t alpha_kill_enabled_ = 0;
     std::array<uint16_t,4>sampler_{};
     InlineBumpEnvironment bump_;
     std::array<std::shared_ptr<const InlineTextureRecord>,4>cache_;
@@ -308,16 +316,38 @@ class InlineTextureBindings {
     // Weak metadata only. A larger lookup cannot keep image pixels alive.
     std::array<QueuedImage,256> queued_images_{};
     using ResidentImage = std::shared_ptr<InlineImageResidency>;
-    using ResidencyTable = std::array<std::array<ResidentImage, 2>, 128>;
-    std::unique_ptr<ResidencyTable>resident_images_;
-    static size_t ResidentSet(uint32_t identity) { return (uint64_t(identity)*11400714819323198485ull)>>57; }
+    using ResidentSetEntries = std::array<ResidentImage, 2>;
+    std::unique_ptr<ResidentSetEntries[]> resident_images_;
+    unsigned resident_set_shift_ = 0;
+
+    void InitializeResidentImages() {
+        const char* wide = std::getenv("TEMP_RECOMP_WIDE_NATIVE_IMAGE_RESIDENCY");
+        if (wide && std::strcmp(wide, "0") && std::strcmp(wide, "1"))
+            throw std::invalid_argument("TEMP_RECOMP_WIDE_NATIVE_IMAGE_RESIDENCY must be 0 or 1");
+        const unsigned set_bits = wide && *wide == '1' ? 9 : 7;
+        resident_images_ = std::make_unique<ResidentSetEntries[]>(size_t{1} << set_bits);
+        resident_set_shift_ = 64 - set_bits;
+    }
+
+    size_t ResidentSet(uint32_t identity) const {
+        return (uint64_t(identity) * 11400714819323198485ull) >> resident_set_shift_;
+    }
     std::shared_ptr<const InlineTextureRecord> ResidentImageFor(const gpu::ImageView&view,std::span<const uint8_t>bytes,bool census,const std::shared_ptr<const InlinePaletteRecord>&palette={},std::shared_ptr<InlineImageResidency>meta={}){
         using Metric=temp_recomp::SourceGraphicsMetric;
         if(census)temp_recomp::RecordSourceGraphics(Metric::TextureResidentLookups);
         const auto miss=[&](Metric reason){if(census)temp_recomp::RecordSourceGraphics(reason);return std::shared_ptr<const InlineTextureRecord>{};};
+        const auto hit = [&](std::shared_ptr<const InlineTextureRecord> owner) {
+            if (census) {
+                temp_recomp::RecordSourceGraphics(Metric::TextureResidentHits);
+                if (view.description.flags & gpu::ImagePalette)
+                    temp_recomp::RecordSourceGraphics(Metric::TextureResidentPaletteHits);
+            }
+            return owner;
+        };
+        const bool rebound = !meta;
         if(!meta){
             if(!resident_images_)return miss(Metric::TextureResidentEmpty);
-            const auto& set = (*resident_images_)[ResidentSet(view.identity)];
+            const auto& set = resident_images_[ResidentSet(view.identity)];
             const auto& newest = set[0];
             const auto& older = set[1];
             meta = newest && newest->shape.identity != view.identity && older && older->shape.identity == view.identity
@@ -333,26 +363,48 @@ class InlineTextureBindings {
         // have released its native image. Pin the version before scanning the
         // source stamps so this work only runs for an image we can return.
         auto resource=meta->resource.load(std::memory_order_acquire).lock();
-        if(!resource)return miss(Metric::TextureResidentResourceExpired);
+        if (!resource) {
+            if (census) temp_recomp::RecordSourceGraphics(Metric::TextureResidentResourceExpired);
+            if (rebound && ReusePendingResidentImages() && ReuseQueuedImages()) {
+                auto pending = meta->latest.lock();
+                if (pending && !pending->GpuOnly() && pending->Matches(view, bytes, palette)) {
+                    if (census) temp_recomp::RecordSourceGraphics(Metric::TextureQueuedHits);
+                    return pending;
+                }
+            }
+            return {};
+        }
         // A retained owner already validates the source, allocation and palette.
         // If that validation fails, do not construct another view of the old image.
         if (auto recent = meta->latest.lock(); recent && recent->GpuOnly()) {
-            if (recent->Matches(view, bytes, palette)) return recent;
+            if (recent->Matches(view, bytes, palette)) return hit(std::move(recent));
             return miss(Metric::TextureResidentProofFailed);
         }
         if (!meta->proof->Unchanged(bytes.data(), bytes.size())) return miss(Metric::TextureResidentProofFailed);
-        auto owner=std::make_shared<const InlineTextureRecord>(meta,std::move(resource));meta->latest=owner;return owner;
+        auto owner=std::make_shared<const InlineTextureRecord>(meta,std::move(resource));meta->latest=owner;return hit(std::move(owner));
     }
     void RememberResidentImage(const std::shared_ptr<const InlineTextureRecord>&owner){
         if(!owner)return;const auto&meta=owner->Residency();if(!meta||!meta->confirmed.load(std::memory_order_acquire))return;
-        if(!resident_images_)resident_images_=std::make_unique<ResidencyTable>();
-        // Keep the two most recent identities in each set, using the prior
-        // table's 256 entries. Neither entry keeps native textures alive.
-        auto& set = (*resident_images_)[ResidentSet(meta->shape.identity)];
+        if(!resident_images_)InitializeResidentImages();
+        // Both capacities keep two recent identities per set. Neither entry
+        // keeps native textures or their encoded snapshots alive.
+        auto& set = resident_images_[ResidentSet(meta->shape.identity)];
         if (set[0] == meta) return;
+        // Let another draw find the snapshot while the renderer is processing
+        // the earlier draw. This weak entry does not retain the encoded bytes.
+        if (ReusePendingResidentImages() && ReuseQueuedImages() && !owner->GpuOnly() && meta->latest.expired())
+            meta->latest = owner;
         if (set[0] && set[0]->shape.identity != meta->shape.identity)
             set[1] = std::move(set[0]);
         set[0] = meta;
+    }
+
+    static bool ReusePendingResidentImages() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("TEMP_RECOMP_PENDING_RESIDENT_IMAGE_REUSE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        return enabled;
     }
 
     static bool ReuseQueuedImages(){
@@ -398,11 +450,11 @@ class InlineTextureBindings {
            !entry.owner.owner_before(owner) && !owner.owner_before(entry.owner))return;
         entry.identity=owner->View().identity;entry.owner=owner;
     }
-    enum:uint16_t{U=1,V=2,W=4,Min=8,Mag=16,Mip=32,Bias=64,LodMin=128,LodMax=256,Border=512};
+    enum:uint16_t{U=1,V=2,W=4,Min=8,Mag=16,Mip=32,Bias=64,LodMin=128,LodMax=256,Border=512,Anisotropy=1024};
 public:
     static constexpr size_t ByteLimit=8u<<20;
     static bool Method(uint32_t m) { return IsInlineTextureMethod(m); }
-    void Reset(){images_=palettes_=controls_=0;sampler_.fill(0);bump_.Reset();cache_.fill({});palette_cache_.fill({});palette_colours_.reset();queued_images_.fill({});resident_images_.reset();}
+    void Reset(){images_=palettes_=controls_=alpha_kill_written_=alpha_kill_enabled_=0;sampler_.fill(0);bump_.Reset();cache_.fill({});palette_cache_.fill({});palette_colours_.reset();queued_images_.fill({});resident_images_.reset();}
     bool HasOverrides()const{return images_||palettes_||controls_||std::any_of(sampler_.begin(),sampler_.end(),[](auto value){return value!=0;});}
     void ApiTexture(unsigned stage){
         if(stage>=4)throw std::invalid_argument("Invalid inline texture stage");
@@ -413,7 +465,9 @@ public:
         if(stage>=4)return;uint16_t mask=0;
         switch(state){
         case gpu::kTssAddressU:mask=U;break;case gpu::kTssAddressV:mask=V;break;case gpu::kTssAddressW:mask=W;break;
-        case gpu::kTssMinFilter:mask=Min;break;case gpu::kTssMagFilter:mask=Mag;break;case gpu::kTssMipFilter:mask=Mip|LodMax;break;
+        case gpu::kTssMinFilter:mask=Min|Anisotropy;break;case gpu::kTssMagFilter:mask=Mag|Anisotropy;break;
+        case gpu::kTssMaxAnisotropy:mask=Anisotropy;break;
+        case gpu::kTssMipFilter:mask=Mip|LodMax;break;
         case gpu::kTssMipLodBias:mask=Bias;break;case gpu::kTssMaxMipLevel:mask=LodMin;break;case gpu::kTssBorderColor:mask=Border;break;
         }sampler_[stage]&=~mask;
     }
@@ -422,6 +476,17 @@ public:
             bump_.ApiWrite(stage, state - gpu::kTssBumpEnvMat00);
     }
     const InlineBumpEnvironment& BumpEnvironment() const noexcept { return bump_; }
+    void ApiAlphaKill(unsigned stage) noexcept { alpha_kill_written_ &= ~(1u << stage); }
+    std::optional<uint8_t> ApplyAlphaKill(const gpu::State& state) const noexcept {
+        if (!alpha_kill_written_) return {};
+        auto mask = uint8_t(alpha_kill_enabled_ & alpha_kill_written_);
+        for (unsigned stage = 0; stage < 4; ++stage) {
+            const auto bit = uint8_t(1u << stage);
+            if (!(alpha_kill_written_ & bit) && state.tss[stage][gpu::kTssAlphaKill] == kControlAlphaKill)
+                mask |= bit;
+        }
+        return mask;
+    }
 
     void Write(std::span<uint32_t>bank,uint32_t method,uint32_t value){
         if(!Method(method)||bank.size()<simple::kWordCount)throw std::invalid_argument("Invalid inline texture word");
@@ -439,7 +504,11 @@ public:
             // CONTROL0 changes activation and sampling limits for the current
             // binding, which may still be the image supplied by the API.
             controls_|=1u<<stage;
-            sampler_[stage]|=LodMin|LodMax;
+            sampler_[stage]|=LodMin|LodMax|Anisotropy;
+            const auto stage_bit = uint8_t(1u << stage);
+            alpha_kill_written_ |= stage_bit;
+            alpha_kill_enabled_ &= ~stage_bit;
+            if (value & kControlAlphaKill) alpha_kill_enabled_ |= stage_bit;
         }
         if(field==36)sampler_[stage]|=Border;
     }
@@ -518,29 +587,54 @@ private:
                     // Both Xbox DMA selectors address the adapter's bounded
                     // physical backing. Zero and the reserved selector reject.
                     const auto dma=w[1]&3;
-                    if((dma!=1&&dma!=2)||!(w[1]&8)||((w[1]>>4)&15)!=2||(w[1]>>28))
+                    const uint32_t dimensions=(w[1]>>4)&15,depth=1u<<(w[1]>>28);
+                    if((dma!=1&&dma!=2)||!(w[1]&8)||(dimensions!=2&&dimensions!=3)||(depth>1&&(dimensions!=3||(w[1]&4))))
                         throw std::invalid_argument("Unsupported inline texture DMA/cube/border/dimension");
-                    if(w[3]&~0x7fffffc0u)throw std::invalid_argument("Unsupported inline texture control flags");
+                    if(w[3]&~(0x7ffffff0u|kControlAlphaKill))throw std::invalid_argument("Unsupported inline texture control flags "+std::to_string(w[3]&15));
                     gpu::TextureDesc d;d.data=map(w[0]);d.format=(w[1]>>8)&255;d.cube=w[1]&4;
                     const auto&f=gpu::Format(d.format);
-                    if(!f.bits||f.host==gpu::Host::None||f.depth)
-                        throw std::invalid_argument("Unsupported inline texture depth/format");
+                    d.depth=depth;
+                    if(!f.bits||f.host==gpu::Host::None)
+                        throw std::invalid_argument("Unsupported inline texture format "+std::to_string(d.format));
                     d.linear=!f.swizzled&&!f.compressed;d.levels=(w[1]>>16)&15;
                     if(!d.levels)throw std::invalid_argument("Inline texture has no levels");
                     if(d.linear){d.width=w[7]>>16;d.height=w[7]&65535;d.pitch=w[4]>>16;
+                        // One texel with a 64-byte pitch has a size word of 0, so the library sends neither
+                        // pitch nor image size and the sampler keeps the last ones. Before any were sent, read
+                        // the texel that word stands for (the CDX demo launcher's 1x1 colour textures).
+                        if(!w[4]&&!w[7]){d.width=d.height=1;d.pitch=64;}
                         if(d.levels!=1||!d.pitch||uint64_t(d.width)*f.bits>uint64_t(d.pitch)*8)
                             throw std::invalid_argument("Invalid inline linear texture pitch/levels");}
                     else{d.width=1u<<((w[1]>>20)&15);d.height=1u<<((w[1]>>24)&15);d.pitch=d.width*f.bits/8;}
-                    if((d.cube&&(d.linear||d.width!=d.height))||!d.width||!d.height||d.width>4096||d.height>4096||d.levels>std::bit_width(std::max(d.width,d.height)))
+                    // The console's largest volume has 512 texels on a side
+                    if((d.cube&&(d.linear||d.width!=d.height))||!d.width||!d.height||d.width>4096||d.height>4096||
+                       (depth>1&&(d.linear||d.width>512||d.height>512||depth>512))||
+                       d.levels>std::bit_width(std::max({d.width,d.height,depth})))
                         throw std::invalid_argument("Invalid inline texture extent/levels");
+                    // Kept from an earlier, larger texture, a linear pitch and size can reach past the end of
+                    // memory. Those rows do not exist; the sampler reads only the ones that do (the CDX demo
+                    // launcher's 1x1 texture at the top of memory after a full-screen one).
+                    if(d.linear&&depth==1&&w[0]<physical_size)
+                        if(const uint64_t rows=(physical_size-w[0])/d.pitch;rows&&rows<d.height)d.height=uint32_t(rows);
                     const uint64_t bytes=temp_recomp::XboxEncodedTextureBytes(d,f);
-                    if(!bytes||bytes>ByteLimit||owners->bytes>ByteLimit-bytes||w[0]>=physical_size||
-                        bytes>physical_size-w[0]||!contains(d.data,uint32_t(bytes)))
-                        throw std::invalid_argument("Inline texture byte/backing limit");
+                    if(!bytes||bytes>ByteLimit)throw std::invalid_argument("Inline texture byte limit");
+                    if(w[0]>=physical_size||bytes>physical_size-w[0]||!contains(d.data,uint32_t(bytes)))
+                        throw std::invalid_argument("Inline texture backing limit");
                     gpu::ImageView view;view.identity=d.data;view.layout_token=uint64_t(d.pitch)<<32|d.format;
-                    view.description={d.width,d.height,1,d.levels,f.host==gpu::Host::BC1?gpu::ImageFormat::BC1:
-                        f.host==gpu::Host::BC2?gpu::ImageFormat::BC2:f.host==gpu::Host::BC3?gpu::ImageFormat::BC3:gpu::ImageFormat::Bgra8,
-                        uint8_t((d.linear?gpu::ImageRectCoordinates:0)|(d.format==0x0b?gpu::ImagePalette:0)|(d.cube?gpu::ImageCube:0)),0,0};
+                    const auto host=gpu::HostStorage(d,f);
+                    // A depth format samples the depth buffer at that address, described as header textures are
+                    view.description={d.width,d.height,depth,d.levels,host==gpu::Host::BC1?gpu::ImageFormat::BC1:
+                        host==gpu::Host::BC2?gpu::ImageFormat::BC2:host==gpu::Host::BC3?gpu::ImageFormat::BC3:
+                        host==gpu::Host::R32F?gpu::ImageFormat::R32Float:gpu::ImageFormat::Bgra8,
+                        uint8_t((d.linear?gpu::ImageRectCoordinates:0)|(d.format==0x0b?gpu::ImagePalette:0)|(d.cube?gpu::ImageCube:0)|
+                                (gpu::OpaqueColorFormat(d.format)?gpu::ImageOpaqueAlpha:0)),
+                        uint8_t(f.depth?(temp_recomp::IsF24Depth(d.format)?gpu::kF24ShadowDepth:(d.format==0x2c||d.format==0x30)?2:1):0),
+                        uint8_t(w[5]>>28)};
+                    if(f.depth&&(depth>1||d.cube||view.description.signed_channels))
+                        throw std::invalid_argument("Unsupported inline depth texture shape "+std::to_string(d.format));
+                    if(view.description.flags&gpu::ImageOpaqueAlpha)view.description.signed_channels&=~gpu::ImageSignedAlpha;
+                    if(view.description.signed_channels&&(view.description.flags&gpu::ImagePalette))
+                        throw std::invalid_argument("Signed channels of an indexed inline texture are unsupported");
                     if((view.description.flags&gpu::ImagePalette)&&(palettes_&(1u<<stage))&&
                        (gpu::ImmutablePaletteHashEnabled()||(NativeImageReuseEnabled()&&NativePaletteImageReuseEnabled()))){
                         capture_palette(stage,w,true);palette_prepared=true;image_palette=next_palettes[stage];
@@ -555,11 +649,11 @@ private:
                         if(shared&&census)temp_recomp::RecordSourceGraphics(Metric::TextureOtherStageHits);
                         if(!shared&&NativeImageReuseEnabled()){
                             shared=ResidentImageFor(view,bytes_view,census,image_palette);
-                            if(shared&&census){temp_recomp::RecordSourceGraphics(Metric::TextureResidentHits);if(view.description.flags&gpu::ImagePalette)temp_recomp::RecordSourceGraphics(Metric::TextureResidentPaletteHits);}
                         }
                         if(!shared&&reuse_queued)shared=QueuedImageFor(view,bytes_view,census,image_palette);
                         if(shared)next_cache[stage]=std::move(shared);
                         else{
+                            if(owners->bytes>ByteLimit-bytes)throw std::invalid_argument("Inline texture combined byte limit");
                             if(next_revision==UINT64_MAX)throw std::overflow_error("Inline image revision exhausted");
                             TEMP_XBE_ZONE("Native inline texture snapshot");
                             next_cache[stage]=InlineTextureRecord::Capture(view,bytes_view,++next_revision,image_palette);
@@ -579,14 +673,20 @@ private:
                         if(meta&&meta->confirmed.load(std::memory_order_acquire)){
                             if(auto resident=ResidentImageFor(view,bytes_view,census,image_palette,meta)){
                                 next_cache[stage]=std::move(resident);
-                                if(census){temp_recomp::RecordSourceGraphics(Metric::TextureResidentHits);if(view.description.flags&gpu::ImagePalette)temp_recomp::RecordSourceGraphics(Metric::TextureResidentPaletteHits);}
                             }
                         }
                     }
                     if(image_palette)if(auto paired=next_cache[stage]->Palette()){
                         next_palettes[stage]=std::move(paired);owners->palettes[stage]=next_palettes[stage];palette_views[stage]=next_palettes[stage]->View();
                     }
-                    owners->images[stage]=next_cache[stage];owners->bytes+=bytes;images[stage]=next_cache[stage]->View();
+                    // One image on several stages (a filter's taps) is held, and counted, once.
+                    bool counted=false;
+                    for(unsigned prior=0;prior<stage;++prior)counted|=owners->images[prior].get()==next_cache[stage].operator->();
+                    if(!counted){
+                        if(owners->bytes>ByteLimit-bytes)throw std::invalid_argument("Inline texture combined byte limit");
+                        owners->bytes+=bytes;
+                    }
+                    owners->images[stage]=next_cache[stage];images[stage]=next_cache[stage]->View();
                 }else next_cache[stage].reset();
             }
             if((palettes_&(1u<<stage))&&!palette_prepared)capture_palette(stage,w,enabled&&needed&&(images[stage].description.flags&gpu::ImagePalette));
@@ -594,19 +694,36 @@ private:
                 throw std::invalid_argument("Indexed inline texture has no verified palette");
             if(sampler_[stage]&&enabled){
                 auto& s=samplers[stage];const auto mask=sampler_[stage];
-                auto address=[](uint32_t v){switch(v){case 1:return gpu::SamplerAddress::Wrap;case 2:return gpu::SamplerAddress::Mirror;case 3:return gpu::SamplerAddress::Clamp;case 4:return gpu::SamplerAddress::Border;default:throw std::invalid_argument("Unsupported inline texture address mode");}};
-                if(mask&U)s.address_u=address(w[2]&15);if(mask&V)s.address_v=address((w[2]>>8)&15);if(mask&W)s.address_w=address((w[2]>>16)&15);
-                if(w[5]&0xf0000000u)throw std::invalid_argument("Signed inline texture channels unsupported");
+                if(w[5]>>28&&needed&&!inline_image)throw std::invalid_argument("Signed channels of a texture the API bound are unsupported");
                 const auto min=(w[5]>>16)&255,mag=(w[5]>>24)&15;
-                if((mask&(Min|Mip))&&(min<1||min>6))throw std::invalid_argument("Unsupported inline texture min filter");
-                if((mask&Mag)&&(mag<1||mag>2))throw std::invalid_argument("Unsupported inline texture mag filter");
+                // Min 7 and mag 4 are the LOD 0 convolution filters; bits 13-15 name their kernel. They are taken
+                // together only: one alone would need the level of detail to choose between two filters.
+                const auto kernel=(w[5]>>13)&7;
+                const bool convolution=min==7&&mag==4&&(kernel==1||kernel==2);
+                if((mask&(Min|Mip))&&!convolution&&(min<1||min>6))throw std::invalid_argument("Unsupported inline texture min filter");
+                if((mask&Mag)&&!convolution&&(mag<1||mag>2))throw std::invalid_argument("Unsupported inline texture mag filter");
                 auto flag=[&](unsigned bit,bool set){s.flags=set?s.flags|bit:s.flags&~bit;};
-                if(mask&Min)flag(gpu::kSamplerMinLinear,min==2||min==4||min==6);
-                if(mask&Mag)flag(gpu::kSamplerMagLinear,mag==2);
-                if(mask&Mip){flag(gpu::kSamplerMipEnabled,min>=3);flag(gpu::kSamplerMipLinear,min>=5);}
+                if(mask&Min)flag(gpu::kSamplerMinLinear,convolution||min==2||min==4||min==6);
+                if(mask&Mag)flag(gpu::kSamplerMagLinear,convolution||mag==2);
+                if(mask&Mip){flag(gpu::kSamplerMipEnabled,!convolution&&min>=3);flag(gpu::kSamplerMipLinear,!convolution&&min>=5);}
+                if(mask&(Min|Mag)){flag(gpu::kSamplerQuincunx,convolution&&kernel==1);flag(gpu::kSamplerGaussian,convolution&&kernel==2);}
+                const auto address = [&](uint32_t mode) {
+                    switch (mode) {
+                    case 1: return gpu::SamplerAddress::Wrap;
+                    case 2: return gpu::SamplerAddress::Mirror;
+                    case 3: return gpu::SamplerAddress::Clamp;
+                    case 4: return gpu::SamplerAddress::Border;
+                    case 5: return gpu::SamplerAddress::ClampWithBorder;
+                    default: throw std::invalid_argument("Unsupported inline texture address mode");
+                    }
+                };
+                if (mask & U) s.address_u = address(w[2] & 15);
+                if (mask & V) s.address_v = address((w[2] >> 8) & 15);
+                if (mask & W) s.address_w = address((w[2] >> 16) & 15);
                 if(mask&Bias){const auto bits=w[5]&8191;s.mip_bias=float(int(bits^4096)-4096)/256.f;}
                 if(mask&LodMin)s.min_lod=float((w[3]>>18)&4095)/256.f;
                 if(mask&LodMax)s.max_lod=float((w[3]>>6)&4095)/256.f;
+                if(mask&Anisotropy)s.max_anisotropy=1u<<((w[3]>>4)&3);
                 if(mask&Border)s.border={float((w[9]>>16)&255)/255,float((w[9]>>8)&255)/255,float(w[9]&255)/255,float(w[9]>>24)/255};
                 // Raw hardware wrapping is explicit,not inferred from UV bounds.
                 s.flags&=~(gpu::kSamplerClampUnitU|gpu::kSamplerClampUnitV);

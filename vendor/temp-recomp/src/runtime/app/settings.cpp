@@ -32,6 +32,9 @@ SOFTWARE.
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -76,6 +79,7 @@ Settings& Get() {
 
 void Load() {
     Settings& s = Get();
+    if (kGame.default_settings) s = *kGame.default_settings;
     toml::table t;
     try {
         t = toml::parse_file(File().string());
@@ -88,6 +92,7 @@ void Load() {
     s.width = t["width"].value_or(s.width);
     s.height = t["height"].value_or(s.height);
     s.render_percent = t["render_percent"].value_or(s.render_percent);
+    s.render_scale = t["render_scale"].value_or(s.render_scale);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
@@ -102,6 +107,8 @@ void Load() {
         if (hdr == m) s.hdr = hdr;
     s.hdr_paper_white = t["hdr_paper_white"].value_or(s.hdr_paper_white);
     s.hdr_peak = t["hdr_peak"].value_or(s.hdr_peak);
+    s.xbox_blur = t["xbox_blur"].value_or(s.xbox_blur);
+    s.start_notice_seconds = t["start_notice_seconds"].value_or(s.start_notice_seconds);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
@@ -117,6 +124,7 @@ toml::table Table() {
                   {"width", int64_t(s.width)},
                   {"height", int64_t(s.height)},
                   {"render_percent", int64_t(s.render_percent)},
+                  {"render_scale", int64_t(s.render_scale)},
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
                   {"anisotropic_filtering", int64_t(s.aniso)},
@@ -125,7 +133,9 @@ toml::table Table() {
                   {"join_ip", s.join_ip},
                   {"hdr", s.hdr},
                   {"hdr_paper_white", int64_t(s.hdr_paper_white)},
-                  {"hdr_peak", int64_t(s.hdr_peak)}};
+                  {"hdr_peak", int64_t(s.hdr_peak)},
+                  {"xbox_blur", s.xbox_blur},
+                  {"start_notice_seconds", int64_t(s.start_notice_seconds)}};
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);
         else t.insert(o.key, int64_t(*o.value));
@@ -192,9 +202,38 @@ float AspectWiden() { return Shaped().widen; }
 
 float TargetAspect() { return Shaped().target; }
 
-float RenderScale(uint32_t guest_height) {
+namespace {
+
+std::atomic<uint32_t> g_guest_height{480};  // as the renderer last asked, for the menu's text
+
+float AutoRenderScale(uint32_t guest_height) {
     float h = Output().height * (Get().render_percent / 100.0f);
     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
+}
+
+}  // namespace
+
+float RenderScale(uint32_t guest_height) {
+    if (guest_height) g_guest_height.store(guest_height, std::memory_order_relaxed);
+    if (const uint32_t percent = Get().render_scale) return std::clamp(percent, 25u, 800u) / 100.0f;
+    return AutoRenderScale(guest_height);
+}
+
+void RenderScaleRefused(float kept) {
+    const uint32_t percent = uint32_t(std::lround(kept * 100.0f));
+    LOGE("render scale %.2f refused by the GPU, staying at %.2f", RenderScale(g_guest_height.load()), kept);
+    Get().render_scale = std::fabs(AutoRenderScale(g_guest_height.load()) - kept) < 1e-3f ? 0 : std::clamp(percent, 25u, 800u);
+    Save();  // else the next start would ask for it again
+}
+
+std::string RenderScaleText() {
+    const auto text = [](float scale) {
+        char number[16];
+        std::snprintf(number, sizeof(number), "%.4gx", std::round(scale * 100.0f) / 100.0f);
+        return std::string(number);
+    };
+    const float scale = RenderScale(g_guest_height.load(std::memory_order_relaxed));
+    return Get().render_scale ? text(scale) : "Auto (" + text(scale) + ")";
 }
 
 HdrMode HdrWanted() {

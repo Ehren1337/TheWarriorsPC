@@ -26,6 +26,7 @@ SOFTWARE.
 
 #include "depth_surface_metadata.h"
 #include "inline_raster_state.h"
+#include "surface_sample_scale.h"
 #include "../../render/native_graphics_state.h"
 
 #include <array>
@@ -68,6 +69,7 @@ void SetDirectRenderTargets(gpu::State& state, InlineRasterState& raster, bool& 
     raw_color_layout_changed = false;
     state.zs = depth_surface;
     state.Mark(&state.zs, sizeof(state.zs));
+    PublishSurfaceSamples(state, {});  // targets set here hold one sample a pixel
     // Re-emit the requested enables when an API call reattaches depth.
     raster.Write(0x30c, depth && host.RequestedRenderState(gpu::kRsZEnable) ? 1 : 0);
     raster.Write(0x32c, depth && host.RequestedRenderState(gpu::kRsStencilEnable) ? 1 : 0);

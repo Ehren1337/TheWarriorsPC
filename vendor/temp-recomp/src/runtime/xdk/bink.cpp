@@ -44,7 +44,10 @@ X86_FUNC(GUEST(BinkGetSummary)) {
 }
 
 // Movies step one frame per game frame, timed by the console's 30 Hz present. Above 30 fps a frame is decoded
-// and advanced only once BinkWait, which follows the movie's own rate and audio, says it is due.
+// and advanced only once BinkWait, which follows the movie's own rate and audio, says it is due. That needs the
+// title's BinkWait and BinkNextFrame; without them (Midnight Club 3 has only BinkDoFrame recognized) the
+// original decodes every frame it is asked for.
+#if HAS_BinkWait && HAS_BinkNextFrame
 namespace {
 
 constexpr uint32_t kBinkWait = SYM(BinkWait);
@@ -78,3 +81,4 @@ X86_FUNC(GUEST(BinkNextFrame)) {
     }
     GUEST_ORIG(BinkNextFrame)(ctx, base);
 }
+#endif

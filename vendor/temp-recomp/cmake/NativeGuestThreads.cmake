@@ -4,7 +4,9 @@ include("${CMAKE_CURRENT_LIST_DIR}/NativeHostLog.cmake")
 
 function(temp_recomp_add_guest_threads target)
     get_filename_component(sdk_root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
-    add_library(${target} STATIC "${sdk_root}/src/runtime/guest_threads.cpp")
+    add_library(${target} STATIC "${sdk_root}/src/runtime/guest_threads.cpp"
+        "${sdk_root}/src/runtime/guest_cpu.cpp" "${sdk_root}/src/runtime/guest_fibers.cpp"
+        "${sdk_root}/src/runtime/guest_coroutines.cpp")
     target_compile_features(${target} PUBLIC cxx_std_20)
     target_compile_definitions(${target} PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
     target_include_directories(${target} PUBLIC "${sdk_root}/src/runtime")

@@ -1,0 +1,59 @@
+# XDK 5849 D3D8LTCG recognition, used with ../signatures.toml when Direct3D_CreateDevice matches a body in
+# abi-variants.toml. The compiler specialized this library per title, so it replaces every D3D row of the parent:
+# the library keeps its own device record and the runtime reads it. See README.md.
+# A row without len and hash is only the API contract the reviewed variants are mapped to.
+[symbols]
+Direct3D_CreateDevice = {sec = "D3D", match_constants = false, ret = 24, regs = []}
+CDevice_KickOff = {sec = "D3D", match_constants = false, ret = 0, regs = ["ecx"]}
+D3D_BlockOnTime = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3D_InitDefaultState = {sec = "D3D", match_constants = false, ret = 0, regs = []}
+D3D_InternalRelease = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3D_KickOffAndWaitForIdle = {sec = "D3D", match_constants = false, ret = 0, regs = ["esi"]}
+D3D_MakeRequestedSpace = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3D_SetFence = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DDevice_BeginPushBuffer = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DDevice_Clear = {sec = "D3D", match_constants = false, ret = 24, regs = []}
+D3DDevice_CopyRects = {sec = "D3D", match_constants = false, ret = 20, regs = []}
+D3DDevice_CreateVertexShader = {sec = "D3D", match_constants = false, ret = 16, regs = []}
+D3DDevice_DeleteVertexShader = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DDevice_EndPushBuffer = {sec = "D3D", match_constants = false, ret = 0, regs = []}
+D3DDevice_PersistDisplay = {sec = "D3D", match_constants = false, ret = 0, regs = []}
+D3DDevice_RunPushBuffer = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3DDevice_SetRenderTarget = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3DDevice_SelectVertexShader = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3DDevice_SetRenderTargetFast = {sec = "D3D", match_constants = false, ret = 12, regs = []}
+D3DDevice_SetShaderConstantMode = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DDevice_SetStreamSource = {sec = "D3D", match_constants = false, ret = 12, regs = []}
+D3DDevice_SetTile = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3DDevice_SetTransform = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+D3DDevice_SetVertexShader = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DDevice_SetViewport = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DDevice_Swap = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+D3DResource_IsBusy = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+TEMP_D3DDisplayConfig = {sec = "D3D", match_constants = false, ret = 32, regs = []}
+TEMP_D3DDeviceTeardown = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+TEMP_D3DFramebufferInit = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+TEMP_GammaRampPublish = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+TEMP_TileMemoryDisable = {sec = "D3D", match_constants = false, ret = 12, regs = []}
+TEMP_TileMemoryEnable = {sec = "D3D", match_constants = false, ret = 32, regs = []}
+# library internal; its reviewed bodies locate D3D_DeferredTextureState where the texture stage setters are inlined
+TEMP_D3DRestoreStateMetadata = {sec = "D3D", match_constants = false, ret = 4, regs = []}
+# library internal; its reviewed bodies locate D3D_VertexInputShader where no input-table selection is linked
+TEMP_D3DDeviceInit = {sec = "D3D", match_constants = false, ret = 8, regs = []}
+
+[anchors]
+XDK5849L_VertexInputSelect = {sec = "D3D", len = 0x5B, hash = "0x6B2446178DEA5512", deep = true, match_constants = false, calls = [[0xB4, "0xD16A08F6E648D23E", [[0x13F, "0xC503611048DF5784"], [0x1FD, "0xACE5A59A060AFB15"], [0x13F, "0xC503611048DF5784"]]], [0x13F, "0xC503611048DF5784", [[0x7A, "0x803D5C09BB3966EE"], [0x166, "0x908AC1E330376097"], [0xA2, "0x68BBBA4B68A1EA1D"], [0xC2, "0x7785F1CEAE98D546"], [0xA2, "0x68BBBA4B68A1EA1D"]]]], k = [0x40, 0x79C, 0x41EA0], ret = 0, regs = ["eax", "ecx"]}
+XDK5849L_SetTextureStageStateNotInline = {sec = "D3D", len = 0xBE, hash = "0xB7BFB3FB9AB96D7D", deep = true, match_constants = false, calls = [[0x105, "0x30895F9490A2D987", [[0x13F, "0xC503611048DF5784"]]], [0x43, "0x2EFD19F3F2308CAA", [[0x13F, "0xC503611048DF5784"]]], [0x3F, "0xC208E3C706A1069", [[0x13F, "0xC503611048DF5784"]]], [0x6B, "0x852CDF4ACA15942F", [[0x13F, "0xC503611048DF5784"]]]], k = [0x480F, 0xFFFFBFF1], ret = 0, regs = ["eax", "ecx", "edx"]}
+XDK5849L_PixelPitch = {sec = "D3D", len = 0x54, hash = "0x43596A66CEB2B1C7", deep = true, match_constants = false, ret = 0, regs = ["esi"]}
+
+[data]
+D3D_Device = {in = "Direct3D_CreateDevice", insn = 0x10, op = "imm"}
+D3D_pDevice = {in = "Direct3D_CreateDevice", insn = 0x11, op = "disp"}
+D3D_DirtyFlags = {in = "D3DDevice_SetStreamSource", insn = 0x19, op = "disp"}
+D3D_Streams = {in = "D3DDevice_SetStreamSource", insn = 0x18, op = "disp"}
+D3D_FvfShader = {in = "D3DDevice_SetVertexShader", insn = 0x1d, op = "imm"}
+D3D_RenderState = {in = "D3D_InitDefaultState", insn = 0x20, op = "disp"}
+D3D_SimpleRenderStateEncode = {in = "D3D_InitDefaultState", insn = 0x1d, op = "disp", access = "read"}
+D3D_VertexInputShader = {in = "XDK5849L_VertexInputSelect", insn = 0x7, op = "imm", variant_sources = ["TEMP_D3DDeviceInit"]}
+D3D_DeferredTextureState = {in = "XDK5849L_SetTextureStageStateNotInline", insn = 0xd, op = "disp", variant_sources = ["TEMP_D3DRestoreStateMetadata"]}
+D3D_TextureFormatTable = {in = "XDK5849L_PixelPitch", insn = 0x12, op = "disp", access = "read"}

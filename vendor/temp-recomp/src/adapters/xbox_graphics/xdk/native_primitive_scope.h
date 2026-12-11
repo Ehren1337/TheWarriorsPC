@@ -1,5 +1,6 @@
 // Compiler-selected counted loop. Own graphics/backing only until original End.
 #pragma once
+#include "../../../runtime/guest_cpu_gate.h"
 #include "cpu/x86_ops.h"
 #include "kernel/memory_lease.h"
 #include "native_primitive_transaction.h"
@@ -9,7 +10,7 @@
 namespace d3d {
 struct NativePrimitiveBinding {temp_recomp::VertexAttributeWriterKind kind;uint32_t entry,refill_return;};
 bool NativePrimitiveBindingsValid(std::span<const NativePrimitiveBinding>);
-std::recursive_mutex&Lock();
+temp_recomp::GuestRecursiveMutex&Lock();
 extern const bool g_native_primitives_enabled;
 inline bool NativePrimitivesEnabled()noexcept{return g_native_primitives_enabled;}
 void CheckNativePrimitiveConfiguration();
@@ -35,7 +36,7 @@ struct NativePrimitiveHost {
 };
 class NativePrimitiveScope {
     struct State {
-        std::unique_lock<std::recursive_mutex>graphics;mem::BackingLease backing;NativePrimitiveHost host;
+        std::unique_lock<temp_recomp::GuestRecursiveMutex>graphics;mem::BackingLease backing;NativePrimitiveHost host;
         X86Context&ctx;temp_recomp::NativePrimitiveTransaction transaction;int exceptions;
         uint32_t calls=0,words=0;
         State(X86Context&c,uint8_t*base,const temp_recomp::NativePrimitiveRegion&r):graphics(Lock()),backing(),host{base,backing},ctx(c),transaction(c,r,host),exceptions(std::uncaught_exceptions()){}

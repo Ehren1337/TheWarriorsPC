@@ -57,6 +57,16 @@ class DeviceTargetOwnership {
     // A superseded binding can still own queued GPU work. A later bind of the
     // same live backing consumes its previous selection in this generation.
     std::map<RetainedBackingKey, TrackedTitleTarget> prior_title_targets_;
+    // Destroyed title targets in prior_title_targets_ that RetireDestroyedTitleTargets has not seen yet, and
+    // whether each was a level of a texture.
+    std::map<RetainedBackingKey, bool> destroyed_title_targets_;
+
+    // The formats PreserveNativeFramebuffer publishes exactly.
+    static bool QualifiedCopyBack(const gpu::RetainedTargetBinding& binding) {
+        const auto format = (binding.surface.format >> 8) & 0xff;
+        return binding.depth ? IsFixedDepth(format) || IsFloat16Depth(format) || IsF24Depth(format)
+                             : format == 0x12 || format == 0x1e;
+    }
 
     static bool SameTitleTarget(const TrackedTitleTarget& tracked, const gpu::Surface& source, bool depth) {
         const auto& previous = tracked.binding.surface;
@@ -275,10 +285,46 @@ class DeviceTargetOwnership {
         std::erase_if(title_targets_, [&](const auto& row) { return row.second.binding.allocation == identity; });
     }
 
+    // On the console a target's memory holds what the GPU last drew into it, and the CPU writes over it
+    // later. A destroyed target written back at a later overlap would overwrite what the title stored there
+    // since: Midnight Club 3 frees the memory of a depth texture whose level it destroyed, puts objects there,
+    // and 88 s later binds a new depth buffer inside it. So a destroyed target whose memory stays allocated
+    // (the title's own heap) is forgotten here. A surface of its own is written back first and its image
+    // dropped; a texture's level keeps its image for the texture, which may still be drawn with. Targets
+    // whose memory the destroy freed are discarded as before.
+    void RetireDestroyedTitleTargets() {
+        if (!Host::Backend() || !Host::Backend()->SupportsRetainedRenderTargets()) {
+            destroyed_title_targets_.clear();
+            return;
+        }
+        while (!destroyed_title_targets_.empty()) {
+            const auto destroyed = destroyed_title_targets_.extract(destroyed_title_targets_.begin());
+            const auto& key = destroyed.key();
+            const bool texture_level = destroyed.mapped();
+            const auto at = prior_title_targets_.find(key);
+            if (at == prior_title_targets_.end()) continue;
+            if (!LiveTitleTarget(at->second)) {
+                DiscardReleasedBacking(at->second);
+                continue;
+            }
+            const auto binding = at->second.binding;
+            if (!texture_level && !materialized_aliases_.contains(key)) {
+                // A format without an exact copy-back (a swizzled colour target) cannot be written back as the
+                // console holds it; its content goes with the target.
+                if (QualifiedCopyBack(binding)) PreserveNativeFramebuffer(binding);
+                Host::Backend()->TakeRetainedRenderTargets(std::span(&binding, 1));
+            }
+            selected_backings_.erase(key);
+            materialized_aliases_.erase(key);
+            prior_title_targets_.erase(key);
+        }
+    }
+
 public:
     void ReclaimReleasedTitleBackings() {
         if (!Host::Backend() || !Host::CanJoin() || prior_title_targets_.empty() ||
             !Host::Backend()->SupportsRetainedRenderTargets()) return;
+        RetireDestroyedTitleTargets();
         auto at = prior_title_targets_.begin();
         while (at != prior_title_targets_.end()) {
             const auto identity = at->first.allocation;
@@ -342,6 +388,7 @@ public:
     }
 
     void PreserveAfterIdle(std::span<const uint32_t> colors, uint32_t depth_header) {
+        RetireDestroyedTitleTargets();
         std::vector<std::pair<uint32_t, bool>> held;
         held.reserve(title_targets_.size() + rebound_framebuffers_.size() + colors.size() + 1);
         for (const auto header : colors)
@@ -357,10 +404,7 @@ public:
             const auto key = BackingKey(binding);
             if (materialized_aliases_.contains(key)) return;
             if (copied.insert(key).second) {
-                const auto format = (binding.surface.format >> 8) & 0xff;
-                if (binding.depth ? !IsFixedDepth(format) && !IsFloat16Depth(format) &&
-                                    !IsF24Depth(format) :
-                                    format != 0x12 && format != 0x1e)
+                if (!QualifiedCopyBack(binding))
                     throw std::logic_error("Held target has an unqualified Xbox copy-back format");
                 PreserveNativeFramebuffer(binding);
             }
@@ -387,6 +431,7 @@ public:
         materialized_aliases_.clear();
         exact_color_allocations_.clear();
         prior_title_targets_.clear();
+        destroyed_title_targets_.clear();
         std::erase_if(title_targets_, [&](const auto& entry) {
             const auto& [header, tracked] = entry;
             if (LiveTitleTarget(tracked) && SameTitleTarget(tracked, Host::ReadSurface(header), tracked.binding.depth)) return false;
@@ -403,9 +448,14 @@ public:
         // Stage a backing pin before invoking it, including recursive parent
         // release, and retain that pin on a worker or guest failure.
         std::optional<RetainedBackingKey> previous;
+        bool title_destroyed = false;
+        // A surface with a parent is a level of a texture, which keeps its pixels.
+        const uint32_t common = Host::ReadWord(resource);
+        const bool texture_level = (common & 0x70000) == 0x50000 && Host::ReadWord(resource + 0x14);
         auto title_target = title_targets_.extract(resource);
         if (title_target && title_target.mapped().used && Host::Backend() && published) {
             previous = BackingKey(title_target.mapped().binding);
+            title_destroyed = true;
             try {
                 prior_title_targets_.try_emplace(*previous, std::move(title_target.mapped()));
             } catch (...) {
@@ -428,7 +478,12 @@ public:
             return_to_guest();
         }
         retained_targets_.Forget(resource);
-        if (previous && Host::CanJoin()) {
+        if (!previous) return;
+        if (title_destroyed && !device_owned) destroyed_title_targets_.insert_or_assign(*previous, texture_level);
+        if (!Host::CanJoin()) return;
+        if (destroyed_title_targets_.contains(*previous)) {
+            RetireDestroyedTitleTargets();
+        } else {
             const auto at = prior_title_targets_.find(*previous);
             if (at != prior_title_targets_.end()) DiscardReleasedBacking(at->second);
         }

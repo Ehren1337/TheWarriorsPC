@@ -15,8 +15,10 @@
 #include "polling_regions.h"
 #include "memory_poll_regions.h"
 #include "movie_wait_recognition.h"
+#include "present_throttle_recognition.h"
 #include "crt_decimal_recognition.h"
 #include "crt_case_inlining.h"
+#include "flag_returns.h"
 #include "crt_buffered_output_recognition.h"
 #include "plain_decimal_recognition.h"
 #include "inflate_tokens_recognition.h"
@@ -24,6 +26,7 @@
 #include "crc32_recognition.h"
 #include "signed_vertex_quantization_recognition.h"
 #include "buffered_field_group_recognition.h"
+#include "control_word_decoder_recognition.h"
 #include "unit_remainder_recognition.h"
 #include "packed_vertex_batch_recognition.h"
 #include "constant_header_trace_sites.h"
@@ -81,6 +84,13 @@ private:
     bool EmitInteger(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
     bool EmitString(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
     bool EmitX87(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
+    bool EmitX87FloatCopy(const ZydisDecodedInstruction& load, const ZydisDecodedOperand* source,
+                          uint32_t store_va, uint32_t following_va);
+    struct X87FloatCopies {
+        std::set<uint32_t> loads;
+        std::map<uint32_t, uint32_t> stores;
+    };
+    X87FloatCopies PlanX87FloatCopies(uint32_t entry, const std::vector<uint32_t>& body) const;
     bool EmitSse(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
     bool EmitMmx(uint32_t va, const ZydisDecodedInstruction& in, const ZydisDecodedOperand* ops);
 
@@ -110,11 +120,15 @@ private:
     std::unique_ptr<temp_recomp::MemoryPollRegions> memory_poll_regions_;
     std::set<uint32_t> memory_poll_partition_words_;
     std::map<uint32_t,temp_recomp::ConstantHeaderTraceSite>constant_header_sites_;
-    enum class MovieOp { None, Retry, Refuse, AudioGuard, Compare, IdleStore, Service, Acquire, Release,
-                         WaitImport, ReleaseImport };
+    enum class MovieOp { None, Retry, Refuse, AudioGuard, AudioStart, AudioQuery, AudioClock, AudioRecovery,
+                         AudioFill, AudioEmptyPrevious, AudioEmptyAvailable, Compare, IdleStore,
+                         Service, Acquire, Release, WaitImport, ReleaseImport, FrameRetry, FrameCompare };
     std::optional<temp_recomp::MovieWaitCandidate> movie_wait_;
+    std::optional<temp_recomp::MovieFrameWaitCandidate> movie_frame_wait_;
+    std::optional<temp_recomp::PresentThrottle> present_throttle_;
+    bool PresentThrottleCall(uint32_t at) const { return present_throttle_ && at == present_throttle_->delay_call; }
     std::optional<temp_recomp::CrtCaseCompare> crt_case_compare_;
-    std::map<uint32_t, temp_recomp::CrtBufferedWriter> crt_buffered_writers_;
+    std::map<uint32_t, std::set<uint32_t>> crt_buffered_writers_;
     std::set<uint32_t> crt_inline_byte_writers_;
     std::map<uint32_t, temp_recomp::DecimalCoefficientRoutine> decimal_prefixes_;
     std::map<uint32_t, temp_recomp::DecimalProductRoutine> decimal_products_;
@@ -124,6 +138,7 @@ private:
     std::map<uint32_t, temp_recomp::Crc32Routine> crc32_;
     std::map<uint32_t, temp_recomp::SignedVertexQuantizationRoutine> signed_vertex_quantization_;
     std::map<uint32_t, temp_recomp::BufferedFieldReader> buffered_field_groups_;
+    std::map<uint32_t, temp_recomp::ControlWordDecoder> control_word_decoders_;
     std::map<uint32_t, temp_recomp::UnitRemainderRoutine> unit_remainders_;
     std::map<uint32_t, temp_recomp::PackedVertexBatchPlan> packed_vertex_batches_;
     std::map<uint32_t,MovieOp> movie_sites_;
@@ -133,11 +148,12 @@ private:
     }
     std::set<uint32_t>emitted_constant_stores_;
     std::string native_io_read_,native_io_write_;
-    size_t native_device_polls_=0,native_cache_requests_=0,native_framebuffer_stores_=0;
+    size_t native_device_polls_=0,native_cache_requests_=0,native_framebuffer_stores_=0,native_hdtv_clocks_=0;
     std::string body_;
     uint32_t entry_ = 0;
     std::set<uint32_t> body_set_;
     std::set<uint32_t> labels_;
+    temp_recomp::FlagReturns flag_returns_;
     // cmp/test peephole
     struct Pending {
         bool valid = false;
@@ -148,4 +164,5 @@ private:
     size_t insn_count_ = 0;
     int ret_bytes_ = -1;
     bool local_x87_ = false;
+    X87FloatCopies x87_float_copies_;
 };

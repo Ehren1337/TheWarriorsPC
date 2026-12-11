@@ -10,6 +10,7 @@ bool NativeOwnedReturnsEnabled(){
         throw std::invalid_argument("TEMP_RECOMP_OWNED_RETURN_PUBLICATION must be0or1");}();return enabled;
 }
 bool OwnedNativeReturnPending();
+bool OwnedNativeReturnHasRetainedSpans();
 bool OwnedNativeReturnOverlaps(uint32_t,uint64_t,bool reports_only=false);
 uint32_t ReadOwnedNativeReturnWord(uint32_t);
 void ReadOwnedNativeReturnData(uint32_t,uint64_t,bool reports_only=false);

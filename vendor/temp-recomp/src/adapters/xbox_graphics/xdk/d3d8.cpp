@@ -15,14 +15,17 @@
 #include "../../../../src/adapters/xbox_graphics/direct_render_targets.h"
 #include "xdk/constant_mode.h"
 #include "xdk/gamma_state.h"
+#include "xdk/native_device_status.h"
 #include "xdk/pixel_shader_record.h"
 #include "xdk/binding_state.h"
 #include "xdk/texture_state_shadow.h"
 #include "../../../../src/adapters/xbox_graphics/texture_state_3925.h"
 #include "../../../../src/adapters/xbox_graphics/tile_memory.h"
 #include "../../../../src/adapters/xbox_graphics/vertex_input_table.h"
+#include "../../../../src/adapters/xbox_graphics/direct_vertex_inputs.h"
 #include "../../../../src/adapters/xbox_graphics/inline_vertex_program.h"
 #include "../../../../src/adapters/xbox_graphics/inline_vertex_selection.h"
+#include "../../../../src/adapters/xbox_graphics/recorded_push_buffer.h"
 #include "../../../../src/adapters/xbox_graphics/inline_indexed_inputs.h"
 #include "../../../../src/adapters/xbox_graphics/indexed_draw_geometry.h"
 #include "../../../../src/adapters/xbox_graphics/indexed_draw_input_cache.h"
@@ -44,7 +47,9 @@
 #include "xdk/inline_window_clip.h"
 #include "xdk/inline_surface_clip.h"
 #include "../../../../src/adapters/xbox_graphics/inline_texture.h"
+#include "../../../../src/adapters/xbox_graphics/source_state_lag.h"
 #include "../../../../src/adapters/xbox_graphics/inline_user_vertices.h"
+#include "../../../../src/adapters/xbox_graphics/native_push_recording.h"
 #include "../../../../src/adapters/xbox_vertex_assembly.h"
 #include "../../../../src/adapters/xbox_graphics/inline_state_dispatch.h"
 #include "xdk/inline_constant_cursor.h"
@@ -58,6 +63,7 @@
 #include "xdk/scissors.h"
 #include "kernel/memory_lease.h"
 #include "kernel/fresh_event.h"
+#include "kernel/presented_frame_wait.h"
 #include <chrono>
 #include <cmath>
 #include <map>
@@ -74,8 +80,12 @@
 #include "../../../../src/runtime/native_host_worker.h"
 #include "core/display_pacing.h"
 #include "../../../../src/adapters/xbox_graphics/vertical_blank.h"
+#include "../../../../src/runtime/display_phase.h"
 #include "gpu/backend.h"
 #include "native_graphics_device.h"
+#if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
+#include "consumer_input_capture.h"
+#endif
 #include "gpu/callback.h"
 #include "xdk/gpu_callback_service.h"
 #include "xdk/native_semaphore_callback.h"
@@ -153,7 +163,22 @@
 #include "gpu/vertex.h"
 #include "xdk/d3d8.h"
 #include "xdk/hle.h"
-#if XDK_VertexShader_RecordVersion == 5849 && HAS_D3DDevice_Release && HAS_D3DDevice_AddRef && \
+// The library's own code keeps the device record and writes its command stream;
+// the runtime reads the record and walks the commands. 3925, 4134 and the link
+// time generated 5849 library differ in offsets, tables and presentation, not
+// in this division. The ordinary 5849 library is replaced instead.
+#define TEMP_SOURCE_DEVICE_5849 (XDK_Device_SourceRecord == 5849)
+#define TEMP_LATER_SOURCE_DEVICE (XDK_VertexShader_RecordVersion == 4134 || TEMP_SOURCE_DEVICE_5849)
+#define TEMP_SOURCE_DEVICE (XDK_VertexShader_RecordVersion == 3925 || TEMP_LATER_SOURCE_DEVICE)
+// The stack slots the original of a replaced function pops, for the wrappers that run it.
+template<size_t N>
+consteval unsigned SourceStackArgs(const char (&name)[N], unsigned count) {
+    const auto map = ::hle::Find(name);
+    return map.mapped ? map.pops : count;
+}
+#define SOURCE_STACK_ARGS(name, count) SourceStackArgs(#name, count)
+
+#if XDK_VertexShader_RecordVersion == 5849 && !TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_Release && HAS_D3DDevice_AddRef && \
     HAS_D3D_InternalRelease && HAS_D3DResource_Release && \
     HAS_D3D_ResourceDestroy && HAS_D3D_ResourceUnregister && defined(XDK_CDevice_ReferenceCount)
 #define TEMP_NATIVE_DEVICE_RELEASE_5849 1
@@ -347,6 +372,19 @@ constexpr uint32_t kDevPush = XDK_CDevice_Push, kDevThreshold = XDK_CDevice_Push
                    kDevPalettes = XDK_CDevice_Palettes;
 constexpr uint32_t kStageStates = XDK_TextureState_Stage, kStreamSize = XDK_Stream_Size;
 
+// XBE_SYNC_REPORT=1 only: table state that reached a walker-submitted draw
+// before its command. Null otherwise; nothing below runs.
+const std::unique_ptr<xdk::SourceStateLag> g_source_lag = XDK_VertexShader_RecordVersion != 4134 && xdk::SourceStateLag::Requested()
+    ? std::make_unique<xdk::SourceStateLag>(XDK_VertexShader_RecordVersion == 3925, kStageStates,
+                                            xdk::SourceStateLag::Requested() == 2) : nullptr;
+#if TEMP_SOURCE_DEVICE_5849
+bool g_source_device_retired = false;  // the device teardown is releasing resources; graphics lock held
+#endif
+bool g_source_walking = false;  // primitives submitted now come from the command walker
+uint32_t SourceLagWord(const xdk::SourceStateLag::Watch& watch) {
+    return R32((watch.texture ? kTextureState : kRenderState) + watch.offset);
+}
+
 // The title's state. g_state is const here: every write goes through Set, Load or Refresh, which mark the 64 byte
 // blocks they write (gpu::State::Mark). The render thread's recorder compares only marked blocks with what it sent,
 // so a write that did not mark would never reach the renderer.
@@ -381,6 +419,23 @@ bool Refresh(const void* p, uint32_t va, size_t n) {
 
 temp_recomp::NativeGraphicsDevice g_graphics_device;
 const auto& g_backend = g_graphics_device.Backend();
+
+// The push buffer a title is recording (D3DDevice_BeginPushBuffer until EndPushBuffer, native_push_recording.h).
+// The observer outlives every recording: a setter on another guest thread may still be in Mark when one ends.
+std::shared_ptr<xdk::NativePushRecording> g_push_recording;
+struct PushWriteObserver final : gpu::StateWriteObserver {
+    std::mutex mutex;
+    std::shared_ptr<xdk::NativePushRecording> target;
+    void Written(size_t offset, size_t bytes) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (target) target->Written(offset, bytes);
+    }
+} g_push_write_observer;
+void RequireNoNativePushRecording(const char* operation) {
+    if (!g_push_recording) return;
+    LOGE("d3d: %s inside a recorded push buffer is unsupported", operation);
+    throw std::logic_error("Operation inside a natively recorded push buffer");
+}
 void PublishNativeCompletedDeviceResults();
 // Full completion includes CPU visibility of earlier original results.
 // Publish only ended queries;newer active counters retain their native scope.
@@ -396,6 +451,7 @@ uint32_t g_source_report=0,g_source_segments=0;
 using temp_recomp::PendingSourceFenceStorage;
 
 void PollNativeSourceFences();
+std::chrono::steady_clock::time_point g_front_buffer_shown;
 void PollNativeVisibilityReports();
 void DrainNativeVisibilityReports();
 void WaitNativeSourceTime(X86Context&,uint32_t);
@@ -403,19 +459,31 @@ void InitializeNativeSourceFences(X86Context&);
 void InitializeNativeSourceFences(X86Context&, PendingSourceFenceStorage&);
 void InitializeNativeConstantBuffers();
 void ReleaseNativeSourceFences();
-std::recursive_mutex g_lock;
+temp_recomp::GuestRecursiveMutex g_lock;
 
 std::unordered_map<uint32_t, std::shared_ptr<gpu::VertexShader>> g_vs;
 xdk::ImmediateShaderViews g_immediate_shader_views;
 xdk::NativeShaderBindings<136> g_shader_bindings;
 static xdk::InlineVertexSelection g_inline_vertex_selection;
 static xdk::InlineVertexInputs g_inline_vertex_inputs;
+// D3DDevice_SetVertexShaderInput's streams (direct_vertex_inputs.h). While they are in force the draws read them
+// with base vertex 0, and the stream table's own bindings wait in regular.
+struct DirectVertexInputs {
+    bool active = false;
+    std::shared_ptr<gpu::VertexShader> declaration;  // the rows the inputs were set with
+    std::array<gpu::State::Stream, 16> regular{};
+    // A selected program drawn with other rows: the program with the rows' layout, and the shader it stands for.
+    std::shared_ptr<gpu::VertexShader> combined, selected;
+};
+static DirectVertexInputs g_direct_inputs;
 static xdk::IndexedAttributeCarryover g_indexed_carryover;
 std::array<uint32_t,xdk::simple::kWordCount> g_compat_simple{};
 static xdk::InlinePixelProgram g_inline_pixel_program;
 static xdk::InlineRasterState g_inline_raster;
 static xdk::InlineFogState g_inline_fog;
 static xdk::InlineSpecularState g_inline_specular;
+static xdk::InlineTextureCoordinateState g_inline_texcoords;
+static xdk::InlineLightingState g_inline_lighting;
 static xdk::InlineClear g_inline_clear;
 static xdk::InlineWindowClip g_inline_window_clip;
 static xdk::InlineSurfaceClip g_inline_surface_clip;
@@ -491,6 +559,11 @@ void Release(X86Context& ctx, uint32_t res) {
 }
 
 static bool g_raw_color_dma_changed=false,g_raw_color_layout_changed=false;
+// The surface format word the command stream last carried, whichever reader consumed it. The library's own
+// target routine sends it again when the back buffer scale or a multisample state changes; the same word again does
+// not change the layout.
+static uint32_t g_raw_color_format_word=0;
+static bool g_raw_color_format_known=false;
 static bool g_inline_callback_active=false;
 void Walk(uint32_t end);
 
@@ -584,13 +657,13 @@ void PublishInlineVertexPrograms(){
 
 #include "xdk/native_return_links.inc"
 
-#if XDK_VertexShader_RecordVersion == 3925
+#if TEMP_SOURCE_DEVICE
 void CaptureDeferredCpu3925();
 void CaptureLightingCpu3925();
 #endif
 struct DeferredDrawHost {
     static void Require(uint32_t address, uint32_t bytes) { ReadNativeReturnData(address, bytes); }
-#if XDK_VertexShader_RecordVersion == 3925
+#if TEMP_SOURCE_DEVICE
     static void CaptureOlderState() { CaptureDeferredCpu3925(); }
     static void CaptureOlderLighting() { CaptureLightingCpu3925(); }
     static bool NeedsCompleteOlderState() {
@@ -611,11 +684,19 @@ struct DeferredDrawHost {
 };
 
 void SyncDeferred() {
+    if (g_source_lag && g_source_walking)
+        g_source_lag->Draw({!gpu::UsesProgrammableVertexShader(g_state), !g_state.ps}, SourceLagWord,
+                           [](const xdk::SourceStateLag::Finding& found) {
+            LOGR("sync report: %s reached a walker-submitted draw before its command: table %08X, %08X at the "
+                 "previous walk end; vertex shader %08X", found.watch->name.c_str(), found.now, found.was,
+                 g_state.vs_handle);
+        });
     DeferredDrawHost host;
-    xdk::PublishDeferredDrawState<XDK_VertexShader_RecordVersion == 3925>(
+    xdk::PublishDeferredDrawState<TEMP_SOURCE_DEVICE, XDK_VertexShader_RecordVersion != 3925>(
         {g_state_data, g_fixed_pixel_dirty, g_compat_simple, g_inline_pixel_program,
          g_inline_surface_clip, g_inline_window_clip, g_viewport_origin3925, g_inline_raster,
-         g_inline_fog, g_inline_specular, g_native_draw_state, &g_inline_textures.BumpEnvironment()},
+         g_inline_fog, g_inline_specular, g_native_draw_state, &g_inline_textures, &g_inline_texcoords,
+         &g_inline_lighting},
         {kRenderState, kTextureState, kStageStates}, host);
 }
 
@@ -712,11 +793,7 @@ uint32_t ConsumeNativeUniformRecord(uint32_t p,uint32_t end){
 }
 
 void StoreVsConstants(uint32_t reg, uint32_t n, uint32_t data) {
-    static const bool native_range = [] {
-        const char* value = std::getenv("TEMP_RECOMP_CONSTANT_RANGES");
-        return !value || !*value || std::strcmp(value, "1") == 0;
-    }();
-    if (native_range && CopyVsConstantRange(reg,n,data)) return;
+    if (CopyVsConstantRange(reg,n,data)) return;
     for (uint32_t i = 0; i + 4 <= n; i += 4) {
         uint32_t r = reg + i / 4;
         if (r >= kVscCount) continue;
@@ -732,9 +809,10 @@ void UpdateViewportConstants() {
     auto& v = g_state.viewport;
     Set(g_state.zscale, ZScale(g_state.zs));
     float hw = v.w * 0.5f, hh = v.h * 0.5f;
-#if XDK_VertexShader_RecordVersion == 3925
+#if TEMP_SOURCE_DEVICE
     // Older native ss_offset holds the separate emitted fixed raster origin.
-    // Its reserved program constants remain the original logical viewport.
+    // The library's own c-37 is the hardware viewport offset it emits before
+    // programmed draws, origin included: AliasViewportOffset3925 publishes it.
     const float program_offset_x=0,program_offset_y=0;
 #else
     const float program_offset_x=g_state.ss_offset_x,program_offset_y=g_state.ss_offset_y;
@@ -744,6 +822,7 @@ void UpdateViewportConstants() {
         Set(g_state.vsc[59], {v.x + program_offset_x + hw + FrameCentreShift(), v.y + program_offset_y + hh,
                               v.min_z * g_state.zscale, 0});
     }
+#if !TEMP_SOURCE_DEVICE  // where the original SetViewport stores it
     // the viewport as the library's SetViewport stores it, for inlined readers
     if (XDK_CDevice_Viewport != xdk::kUnknown) {
         uint32_t p = kDevice + XDK_CDevice_Viewport;
@@ -754,7 +833,24 @@ void UpdateViewportConstants() {
         std::memcpy(HostPtr(p + 16), &v.min_z, 4);
         std::memcpy(HostPtr(p + 20), &v.max_z, 4);
     }
+#endif
 }
+
+#if TEMP_SOURCE_DEVICE
+// The hardware keeps NV097_SET_VIEWPORT_OFFSET in transform constant 59, which
+// programs read as c-37. Before programmed draws the older library emits the
+// viewport centre plus its screen origin there, so title programs place
+// geometry on the same subpixel grid as fixed-function draws; a coplanar fixed
+// decal over a programmed surface depends on that. X and Y only: Z and W stay
+// as the viewport publishes them.
+void AliasViewportOffset3925(uint32_t method, uint32_t bits) {
+    if (g_own_constants || (method != 0xa20 && method != 0xa24)) return;
+    auto c = g_state.vsc[59];
+    if (method == 0xa20) c[0] = std::bit_cast<float>(bits) + FrameCentreShift();
+    else c[1] = std::bit_cast<float>(bits);
+    if (std::memcmp(&c, &g_state.vsc[59], sizeof(c))) Set(g_state.vsc[59], c);
+}
+#endif
 
 // Called with g_lock held. Only CPU mappings/native state marks occur under
 // backing leases;fixed-program capture/publication happens after their release.
@@ -939,6 +1035,7 @@ void SetComplex(uint32_t rs, uint32_t v) {
         rs==gpu::kRsFrontFace?R32(kRenderState+gpu::kRsCullMode*4):0;
     g_inline_raster.ApiWrite(rs,v,peer);
     g_inline_specular.ApiWrite(rs);
+    if(rs==gpu::kRsFogColor)g_inline_fog.WriteColour(v);  // the setter's command, sent now
     if(rs==gpu::kRsPsTextureModes){g_compat_simple[0x1e70/4]=v;Set(g_state.pixel_texture,xdk::DecodePixelTextureModes(v));}
     Set(g_state.rs[rs], v);
     W32(kRenderState + rs * 4, v);
@@ -992,6 +1089,15 @@ struct VerticalBlankHost {
         PulseSourcePresentation3925(field);
     }
 #endif
+#if XDK_VBlank_RecordVersion != 3925 && !TEMP_LATER_SOURCE_DEVICE
+    // The swaps of the other devices wait for blanks themselves.
+    static auto Period() { return temp_recomp::TitleDisplayPhase().Period(); }
+    static auto Correction(temp_recomp::DisplayPhase::Clock::time_point next) {
+        return temp_recomp::TitleDisplayPhase().Correction(next);
+    }
+#endif
+    // when each blank came, for the flip of a swap made after it
+    static void Blank(temp_recomp::DisplayPhase::Clock::time_point at) { temp_recomp::TitleDisplayPhase().Blank(at); }
     static ObjectRef Event() { return FromPointer(kDevice + XDK_CDevice_VBlankEvent); }
     static void Signal(const ObjectRef& event) { SetEvent(*event); }
     static void Reset(const ObjectRef& event) { ResetEvent(*event); }
@@ -1004,7 +1110,9 @@ struct VerticalBlankHost {
             return memory.Read(XDK_CDevice_VBlankCallback);
         });
 #else
-        std::lock_guard lock(g_lock);
+        // Swap waits for its frame, and for a blank when the display mode changes, under the graphics lock.
+        // Blanks go on meanwhile: titles measure time by counting them.
+        const mem::BackingLease lease;
         return Dev(XDK_CDevice_VBlankCallback);
 #endif
     }
@@ -1061,7 +1169,7 @@ void InitializeVerticalBlank() {
 }  // namespace
 
 const gpu::State& State() { return g_state; }
-std::recursive_mutex& Lock() { return g_lock; }
+temp_recomp::GuestRecursiveMutex& Lock() { return g_lock; }
 
 unsigned NativeAttributeBatchPolicy() {
     static const unsigned policy=[] {
@@ -1084,7 +1192,7 @@ void StopGpuCallbacks() {
 #endif
     callback_service::Stop();
     if(XDK_VertexShader_RecordVersion==3925||temp_recomp::UseGpuCompletionRetirement(std::getenv("TEMP_RECOMP_GPU_COMPLETION_RETIREMENT"))||gpu::NativeVisibilityDeliveryEnabled()){
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         if(g_backend)g_backend->StopCompletionRetirement();
     }
 }
@@ -1117,10 +1225,32 @@ namespace d3d {void ConfigureUniformCallCapture();void ConfigureDynamicRows();}
 using namespace d3d;
 
 #include "xdk/device_3925.inc"
+#include "xdk/device_4134.inc"
+#include "xdk/push_buffer_5849.inc"
 
 // device
 
 #include "device_release_entry.inc"
+
+#if XDK_VBlank_RecordVersion != 3925 && !TEMP_LATER_SOURCE_DEVICE
+#if HAS_Direct3D_EnumAdapterModes
+// The library's own list of modes, its 60 Hz ones with GameInfo::refresh_rate
+X86_EXTERN_FUNC(GUEST_ORIG(Direct3D_EnumAdapterModes));
+X86_FUNC(GUEST(Direct3D_EnumAdapterModes)) {
+    const uint32_t mode = R32(ctx.esp + 12);
+    GUEST_ORIG(Direct3D_EnumAdapterModes)(ctx, base);
+    const temp_recomp::FramePause::GuestEntry entry;
+    if (!ctx.eax && app::kGame.refresh_rate && R32(mode + 8) == 60) W32(mode + 8, app::kGame.refresh_rate);
+}
+#endif
+// Refreshes come at the rate of the mode the title asks CreateDevice for
+// FullScreen_RefreshRateInHz and FullScreen_PresentationInterval of D3DPRESENT_PARAMETERS
+static void SetRefreshRate(uint32_t parameters) {
+    const uint32_t rate = R32(parameters + 0x2C), interval = R32(parameters + 0x30);
+    temp_recomp::TitleDisplayPhase().Refreshes(rate && rate == app::kGame.refresh_rate ? rate : 60);
+    temp_recomp::TitleDisplayPhase().ShowsAtBlank(!(interval & 0x80000000u));
+}
+#endif
 
 #if TEMP_NATIVE_DEVICE_RELEASE_5849
 namespace {
@@ -1138,11 +1268,11 @@ struct DeviceCreateHost5849 {
     static bool EnsureRenderer(uint32_t width, uint32_t height) { return EnsureNativeBackend(width, height); }
     static void RetireRenderer() { g_graphics_device.Retire(); }
     static void RestoreTarget(uint32_t header, bool depth) { RestoreNativeHeldFramebuffer(header, depth); }
-    void FinishRetirement(std::unique_lock<std::recursive_mutex>& lock) { FinishDeviceRetirement(lock, ctx); }
+    void FinishRetirement(std::unique_lock<temp_recomp::GuestRecursiveMutex>& lock) { FinishDeviceRetirement(lock, ctx); }
 
     static auto FenceLayout() {
         return xdk::SourceFenceLayout(XDK_VertexShader_RecordVersion, XDK_CDevice_Size,
-                                      XDK_CDevice_Time, kDevPush, kDevThreshold);
+                                      XDK_CDevice_Time, kDevPush, kDevThreshold, XDK_CDevice_FenceReport);
     }
 
     static void PrepareFrame(const temp_recomp::DevicePresentation5849& present,
@@ -1155,6 +1285,7 @@ struct DeviceCreateHost5849 {
         LOGI("d3d: CreateDevice %ux%u format %X buffers %u depth %u format %X interval %X flags %X",
              present.width, present.height, present.format, present.back_buffers, present.auto_depth,
              present.depth_format, present.interval, R32(parameters + 0x28));
+        SetRefreshRate(parameters);
         g_native_projection_ready = false;
         g_scanout_format = color_format;
         g_framebuffer_mode.Publish(present.width, present.height, color_format);
@@ -1175,9 +1306,10 @@ struct DeviceCreateHost5849 {
                     PendingSourceFenceStorage& source_fences, bool& starting_refresh) {
         const auto w = present.width, h = present.height;
         g_state_data = gpu::State{}; g_native_draw_state.InvalidatePublication();  // every block marked
+    g_direct_inputs = {};
         g_immediate_shader_views.Clear();
         g_shader_bindings.Reset();g_inline_vertex_program.Reset();g_inline_vertex_program_cache.Reset();g_inline_vertex_selection.Reset();g_inline_vertex_inputs.Reset();g_indexed_carryover.Invalidate();
-        g_inline_pixel_program.Reset();g_inline_raster.Reset();g_inline_fog.ResetDevice();g_inline_specular.Reset();g_inline_clear.Reset();g_inline_window_clip.Reset();g_inline_surface_clip.Reset();g_inline_textures.Reset();g_inline_constants.Reset();g_compat_simple.fill(0);
+        g_inline_pixel_program.Reset();g_inline_raster.Reset();g_inline_fog.ResetDevice();g_inline_specular.Reset();g_inline_texcoords.Reset();g_inline_lighting.Reset();g_inline_clear.Reset();g_inline_window_clip.Reset();g_inline_surface_clip.Reset();g_inline_textures.Reset();g_inline_constants.Reset();g_compat_simple.fill(0);
         g_fvf_system_programs.Reset();
         Set(g_state.viewport, {0, 0, w, h, 0.0f, 1.0f});
         float one = 1.0f, zs = ZScale(SurfaceOf(g_depth));
@@ -1228,10 +1360,15 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     InitializeNativeConstantBuffers();
     d3d::ConfigureUniformCallCapture();
     XDK_REQUIRE("d3d", XDK_DATA(D3D_Device), XDK_DATA(D3D_pDevice), XDK_DATA(D3D_DirtyFlags),
-                XDK_DATA(D3D_DeferredTextureState), XDK_DATA(D3D_RenderState), XDK_DATA(D3D_Streams),
+                XDK_DATA(D3D_DeferredTextureState), XDK_DATA(D3D_RenderState),
                 XDK_DATA(D3D_SimpleRenderStateEncode));
+    // A source device reads the stream table only in the SetStreamSource wrapper, which requires it there; a
+    // title that links no SetStreamSource (a plain D3D8 5233 demo menu) draws without it.
+    if (!TEMP_SOURCE_DEVICE || HAS_D3DDevice_SetStreamSource) XDK_REQUIRE("d3d", XDK_DATA(D3D_Streams));
 #if XDK_VertexShader_RecordVersion == 3925
     return CreateDevice3925(ctx,a[3],a[4],a[5]);
+#elif TEMP_LATER_SOURCE_DEVICE
+    return CreateSourceDevice(ctx,a[3],a[4],a[5]);
 #endif
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Push), XDK_KEY(CDevice_PushThreshold), XDK_KEY(CDevice_BaseVertex),
                 XDK_KEY(CDevice_IndexBuffer), XDK_KEY(CDevice_ZScale), XDK_KEY(CDevice_DepthPitch), XDK_KEY(CDevice_SuperSampleX),
@@ -1241,7 +1378,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
                 XDK_KEY(DirtyFlags_Texture), XDK_KEY(TextureState_Stage), XDK_KEY(Stream_Size),
                 XDK_KEY(Stream_Stride), XDK_KEY(Stream_Buffer));
     xdk::RequireDepthPitchLayout(XDK_CDevice_Size,XDK_CDevice_DepthPitch);
-    std::unique_lock<std::recursive_mutex> lock(g_lock);
+    std::unique_lock<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     DeviceCreateHost5849 host{ctx};
     return temp_recomp::CreateDevice5849(host,
         {g_native_device_release, g_native_framebuffers, g_buffers, g_depth, g_buffer_count,
@@ -1258,10 +1395,15 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     InitializeNativeConstantBuffers();
     d3d::ConfigureUniformCallCapture();
     XDK_REQUIRE("d3d", XDK_DATA(D3D_Device), XDK_DATA(D3D_pDevice), XDK_DATA(D3D_DirtyFlags),
-                XDK_DATA(D3D_DeferredTextureState), XDK_DATA(D3D_RenderState), XDK_DATA(D3D_Streams),
+                XDK_DATA(D3D_DeferredTextureState), XDK_DATA(D3D_RenderState),
                 XDK_DATA(D3D_SimpleRenderStateEncode));
+    // A source device reads the stream table only in the SetStreamSource wrapper, which requires it there; a
+    // title that links no SetStreamSource (a plain D3D8 5233 demo menu) draws without it.
+    if (!TEMP_SOURCE_DEVICE || HAS_D3DDevice_SetStreamSource) XDK_REQUIRE("d3d", XDK_DATA(D3D_Streams));
 #if XDK_VertexShader_RecordVersion == 3925
     return CreateDevice3925(ctx,a[3],a[4],a[5]);
+#elif TEMP_LATER_SOURCE_DEVICE
+    return CreateSourceDevice(ctx,a[3],a[4],a[5]);
 #endif
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Push), XDK_KEY(CDevice_PushThreshold), XDK_KEY(CDevice_BaseVertex),
                 XDK_KEY(CDevice_IndexBuffer), XDK_KEY(CDevice_ZScale), XDK_KEY(CDevice_DepthPitch), XDK_KEY(CDevice_SuperSampleX),
@@ -1271,7 +1413,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
                 XDK_KEY(DirtyFlags_Texture), XDK_KEY(TextureState_Stage), XDK_KEY(Stream_Size),
                 XDK_KEY(Stream_Stride), XDK_KEY(Stream_Buffer));
     xdk::RequireDepthPitchLayout(XDK_CDevice_Size,XDK_CDevice_DepthPitch);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     uint32_t pp = a[4];  // D3DPRESENT_PARAMETERS
     uint32_t w = R32(pp), h = R32(pp + 4), fmt = R32(pp + 8), count = std::max<uint32_t>(R32(pp + 12), 1);
     uint32_t auto_depth = R32(pp + 0x20), depth_fmt = R32(pp + 0x24), interval = R32(pp + 0x30);
@@ -1300,7 +1442,7 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
             return fail(kD3dOutOfMemory);
     }
     const auto fence_layout = xdk::SourceFenceLayout(
-        XDK_VertexShader_RecordVersion, XDK_CDevice_Size, XDK_CDevice_Time, kDevPush, kDevThreshold);
+        XDK_VertexShader_RecordVersion, XDK_CDevice_Size, XDK_CDevice_Time, kDevPush, kDevThreshold, XDK_CDevice_FenceReport);
     if (!pending.source_fences.Allocate(fence_layout)) return fail(kD3dOutOfMemory);
     if (!EnsureNativeBackend(w, h)) return fail(kD3dNotAvailable);
 
@@ -1313,6 +1455,9 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     g_frame_h = h;
     LOGI("d3d: CreateDevice %ux%u format %X buffers %u depth %u format %X interval %X flags %X", w, h, fmt, count,
          auto_depth, depth_fmt, interval, R32(pp + 0x28));
+#if XDK_VBlank_RecordVersion != 3925 && !TEMP_LATER_SOURCE_DEVICE
+    SetRefreshRate(pp);
+#endif
     g_native_projection_ready=false;
     std::memset(HostPtr(kDevice), 0, XDK_CDevice_Size);
     if (pending.scratch) {
@@ -1328,9 +1473,10 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     g_depth = pending.depth.Publish();
     W32(kDevicePtr, kDevice);
     g_state_data = gpu::State{}; g_native_draw_state.InvalidatePublication();  // every block marked
+    g_direct_inputs = {};
     g_immediate_shader_views.Clear();
     g_shader_bindings.Reset();g_inline_vertex_program.Reset();g_inline_vertex_program_cache.Reset();g_inline_vertex_selection.Reset();g_inline_vertex_inputs.Reset();g_indexed_carryover.Invalidate();
-    g_inline_pixel_program.Reset();g_inline_raster.Reset();g_inline_fog.ResetDevice();g_inline_specular.Reset();g_inline_clear.Reset();g_inline_window_clip.Reset();g_inline_surface_clip.Reset();g_inline_textures.Reset();g_inline_constants.Reset();g_compat_simple.fill(0);
+    g_inline_pixel_program.Reset();g_inline_raster.Reset();g_inline_fog.ResetDevice();g_inline_specular.Reset();g_inline_texcoords.Reset();g_inline_lighting.Reset();g_inline_clear.Reset();g_inline_window_clip.Reset();g_inline_surface_clip.Reset();g_inline_textures.Reset();g_inline_constants.Reset();g_compat_simple.fill(0);
     g_fvf_system_programs.Reset();
     Set(g_state.viewport, {0, 0, w, h, 0.0f, 1.0f});
     SetDev(kDevRenderTarget, g_buffers[1]);
@@ -1355,6 +1501,12 @@ HLE_STDCALL(Direct3D_CreateDevice, 6) {
     if (XDK_CDevice_DisplayFlags != xdk::kUnknown) SetDev(XDK_CDevice_DisplayFlags, 0x400000 | (app::Widescreen() ? 0x10000 : 0));
 #if HAS_D3D_FvfShader
     if (XDK_CDevice_VertexShader != xdk::kUnknown) SetDev(XDK_CDevice_VertexShader, SYM(D3D_FvfShader));
+#endif
+#if HAS_D3D_DirectVertexShader
+    // The library's init clears the direct shader record (0x46 dwords) and marks it a program (flags 0x10), so a
+    // selection after a fixed shader switches the hardware to program mode.
+    std::memset(HostPtr(SYM(D3D_DirectVertexShader)), 0, 0x46 * 4);
+    W32(SYM(D3D_DirectVertexShader) + 4, 0x10);
 #endif
     InitializeVerticalBlank();
     Set(g_state.rt, SurfaceOf(g_buffers[1]));
@@ -1384,10 +1536,10 @@ uint32_t SurfaceBytes(uint32_t res) {
 }  // namespace
 
 HLE_STDCALL(D3D_BlockOnResource, 1) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
     uint32_t res = a[0];
     if (res && g_backend) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         Walk(Dev(kDevPush)); // Retire pending source readers before CPU access.
         uint32_t type = R32(res) & 0x70000;  // 0x40000 texture, 0x50000 surface
         if (type == 0x40000 || type == 0x50000) {
@@ -1414,9 +1566,9 @@ HLE_STDCALL(D3D_BlockOnResource, 1) {
 // title may read what the GPU drew
 
 HLE_STDCALL(D3DResource_BlockUntilNotBusy, 1) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
     if (a[0] && g_backend) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         Walk(Dev(kDevPush)); // Retire pending source readers before CPU access.
         g_backend->WaitResource(a[0]);
     }
@@ -1428,8 +1580,8 @@ HLE_STDCALL(D3DResource_BlockUntilNotBusy, 1) {
 #endif
 #if HAS_TEMP_DeviceBusyQuery
 HLE_STDCALL(TEMP_DeviceBusyQuery, 0) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if(!g_backend||!g_backend->SupportsDeviceBusy())throw std::logic_error("Required native device status unavailable");
     Walk(Dev(kDevPush));
     const bool busy=g_backend->DeviceBusy();
@@ -1437,9 +1589,26 @@ HLE_STDCALL(TEMP_DeviceBusyQuery, 0) {
     return busy?1:0;
 }
 #endif
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DResource_IsBusy
+X86_EXTERN_FUNC(GUEST_ORIG(D3DResource_IsBusy));
+#endif
 HLE_STDCALL(D3DResource_IsBusy, 1) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DResource_IsBusy
+    // The original compares the resource's time with the last one the GPU reported. A title may call it in a loop
+    // with no other device call, so it must consume the commands and look at the GPU itself.
+    {
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+        if (g_source_report) {
+            Walk(Dev(kDevPush));
+            PollNativeSourceFences();
+        }
+    }
+    GUEST_ORIG(D3DResource_IsBusy)(ctx, kernel::g_base);
+    ctx.esp -= (SOURCE_STACK_ARGS(D3DResource_IsBusy, 1) + 1) * 4;
+    return ctx.eax;
+#else
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     uint32_t res = a[0];
     if (!res) return 0;
     if (g_backend) Walk(Dev(kDevPush)); // Busy includes unconsumed inline draws.
@@ -1447,6 +1616,7 @@ HLE_STDCALL(D3DResource_IsBusy, 1) {
     uint32_t common = R32(res), parent = (common & 0x70000) == 0x50000 ? R32(res + 0x14) : 0;
     if ((common & 0x780000) || (parent && (R32(parent) & 0x780000))) return 1;  // internal reference count
     return g_backend && g_backend->Busy(res) ? 1 : 0;
+#endif
 }
 namespace d3d {
 namespace {
@@ -1489,9 +1659,12 @@ void PublishNativeCompletedDeviceResults(){
 #include "xdk/source_fence_state.inc"
 } // namespace d3d
 
+#if TEMP_LATER_SOURCE_DEVICE
+namespace { void ShowDrawnFrontBuffer(); }
+#endif
 HLE_STDCALL(D3D_BlockOnTime, 2) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     // Source stamps remain distinct from native GPU and CPU-publication IDs.
     if (diag::Perf()) {
         const uint32_t caller=R32(ctx.esp),kind=a[1];
@@ -1504,18 +1677,24 @@ HLE_STDCALL(D3D_BlockOnTime, 2) {
         if(resource_helper)LOG_FIRST(4,"d3d: source time wait resource-helper caller %08X stamp %08X kind %u",caller,a[0],kind);
         else LOG_FIRST(16,"d3d: source time wait UNMAPPED caller %08X stamp %08X kind %u",caller,a[0],kind);
     }
+#if TEMP_SOURCE_DEVICE_5849
+    if(g_source_device_retired)return 0; // The teardown completed all work first.
+#endif
     WaitNativeSourceTime(ctx,a[0]);
+#if TEMP_LATER_SOURCE_DEVICE
+    ShowDrawnFrontBuffer();
+#endif
     return 0;
 }
 HLE_STDCALL(D3DDevice_BlockOnFence, 1) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     WaitNativeSourceTime(ctx,a[0]);
     return 0;
 }
 HLE_STDCALL(D3DDevice_InsertFence, 0) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
 #if HAS_D3D_SetFence
     return GUEST_CALL(D3D_SetFence,ctx,{0});
 #else
@@ -1523,8 +1702,8 @@ HLE_STDCALL(D3DDevice_InsertFence, 0) {
 #endif
 }
 HLE_STDCALL(D3DDevice_IsFencePending, 1) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     Walk(Dev(kDevPush));
     // The walker already polled. Preserve the observation after a capture sink.
     if (temp_recomp::queue_capture_sink.load(std::memory_order_relaxed)) PollNativeSourceFences();
@@ -1536,12 +1715,15 @@ X86_EXTERN_FUNC(GUEST_ORIG(D3D_SetFence));
 HLE_STDCALL(D3D_SetFence, 1) {
 #if TEMP_RECOMP_OBSERVED_FENCE_3925
     using Scope=temp_recomp::IndexedSourceCallScope;
-    if(Scope::HasPendingOutput()&&temp_recomp::ProducerBatchLease<std::recursive_mutex>::Held(g_lock))
+    if(Scope::HasPendingOutput()&&temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::Held(g_lock))
         Scope::MaterializeBeforeOpaqueCall();
 #endif
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
 #if HAS_D3D_SetFence
+#if TEMP_SOURCE_DEVICE_5849
+    if(Dev(XDK_CDevice_Flags)&4)throw std::logic_error("A fence inside a recorded push buffer is unsupported");
+#endif
     if(!g_source_report)throw std::logic_error("Source fence producer before initialization");
     const auto entry_stack=ctx.esp;
     // Original CPU writer preserves flags,deferred kickoff,rings and return.
@@ -1556,7 +1738,7 @@ HLE_STDCALL(D3D_SetFence, 1) {
             Scope::MaterializeBeforeOpaqueCall();
         else {
             const auto layout=xdk::SourceFenceLayout(XDK_VertexShader_RecordVersion,XDK_CDevice_Size,
-                                                     XDK_CDevice_Time,kDevPush,kDevThreshold);
+                                                     XDK_CDevice_Time,kDevPush,kDevThreshold,XDK_CDevice_FenceReport);
             Scope::MaterializeForAccess(kDevice+layout.report,4);
             Scope::MaterializeForAccess(g_source_report,4);
         }
@@ -1576,8 +1758,8 @@ extern "C" void temp_recomp_observed_fence_3925(X86Context&,uint8_t*)
 #undef TEMP_RECOMP_FENCE_SYMBOL_
 #endif
 HLE_STDCALL(D3D_KickOffAndWaitForIdle, 0) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if (g_backend) Walk(Dev(kDevPush)); // Preserve native fence/submission order.
     if (diag::Perf()) LOG_FIRST(16, "native GPU flush caller: explicit-idle return %08X", R32(ctx.esp));
     if (g_backend) CompleteNativeGpuWork("explicit idle");
@@ -1585,8 +1767,8 @@ HLE_STDCALL(D3D_KickOffAndWaitForIdle, 0) {
 }
 namespace d3d {
 gpu::DeviceProgress ReadNativeDeviceProgress(uint32_t device) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if(device!=kDevice||!g_backend||!g_backend->SupportsDeviceBusy())
         throw std::logic_error("Required native device progress unavailable");
     Walk(Dev(kDevPush));
@@ -1597,7 +1779,7 @@ gpu::DeviceProgress ReadNativeDeviceProgress(uint32_t device) {
     return progress;
 }
 uint32_t NativeCacheRequestStatus(uint32_t register_base) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if(register_base!=0xfd000000u||!g_backend||!g_backend->SupportsDeviceBusy())
         throw std::logic_error("Unsupported native cache request status");
     if(g_native_cache_failure)std::rethrow_exception(g_native_cache_failure);
@@ -1606,14 +1788,30 @@ uint32_t NativeCacheRequestStatus(uint32_t register_base) {
     return 0;
 }
 void CompleteNativeCacheRequest(uint32_t register_base,uint32_t request) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if(register_base!=0xfd000000u||request!=0x10000u||!g_backend||!g_backend->SupportsDeviceBusy())
         throw std::logic_error("Unsupported native cache request");
     if(g_native_cache_failure)std::rethrow_exception(g_native_cache_failure);
     try { Walk(Dev(kDevPush));CompleteNativeGpuWork("native cache request"); }
     catch (...) {g_native_cache_failure=std::current_exception();throw;}
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+// The display driver's HDTV pixel clock written inline, as D3D8LTCG titles do (TEMP_D3DHdtvClock is the same code
+// as a function). The host swap chain owns the output timing, so no clock is set, but the word must be one the
+// driver writes. The latch is kept as a word: the driver flips bit 0 of what it reads back.
+namespace { std::atomic<uint32_t> g_hdtv_clock_latch{0}; }
+void NativeHdtvClock(uint32_t register_base,uint32_t word) {
+    if(register_base!=0xfd000000u||(word!=0xdaebcu&&word!=0xe2194u&&word!=0x108e48u))
+        throw std::invalid_argument("Unknown native HDTV clock write");
+}
+uint32_t NativeHdtvClockLatch(uint32_t register_base) {
+    if(register_base!=0xfd000000u)throw std::invalid_argument("Unknown native HDTV clock latch");
+    return g_hdtv_clock_latch.load(std::memory_order_relaxed);
+}
+void SetNativeHdtvClockLatch(uint32_t register_base,uint32_t latch) {
+    if(register_base!=0xfd000000u||latch>1)throw std::invalid_argument("Unknown native HDTV clock latch");
+    g_hdtv_clock_latch.store(latch,std::memory_order_relaxed);
 }
 } // namespace d3d
 
@@ -1626,11 +1824,11 @@ static void GuardIndexedKickoff3925();
 HLE_FASTCALL(CDevice_KickOff, 0) {
 #if TEMP_RECOMP_OBSERVED_FENCE_3925
     using Scope=temp_recomp::IndexedSourceCallScope;
-    if(Scope::HasPendingOutput()&&temp_recomp::ProducerBatchLease<std::recursive_mutex>::Held(g_lock))
+    if(Scope::HasPendingOutput()&&temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::Held(g_lock))
         Scope::MaterializeBeforeOpaqueCall();
 #endif
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if (g_backend) {
 #if TEMP_RECOMP_OBSERVED_FENCE_3925
         struct IndexedKick {
@@ -1666,19 +1864,36 @@ extern "C" void temp_recomp_observed_kick_3925(X86Context&,uint8_t*)
 // that reviewed argument map; a different device is not a supported submission.
 HLE_STDCALL(TEMP_D3DMakeSpace, 1) {
     if(a[0]!=kDevice)throw std::invalid_argument("Unknown source device in MakeSpace");
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     return ScratchPush();
 }
 #endif
 
 HLE_STDCALL(D3DDevice_MakeSpace, 0) {
     LOG_FIRST(16, "d3d: MakeSpace from %08X, some caller still pushes hardware commands", R32(ctx.esp));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     return ScratchPush();
 }
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3D_MakeRequestedSpace
+X86_EXTERN_FUNC(GUEST_ORIG(D3D_MakeRequestedSpace));
+#endif
 HLE_STDCALL(D3D_MakeRequestedSpace, 2) {
     LOG_FIRST(16, "d3d: MakeRequestedSpace from %08X", R32(ctx.esp));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+#if TEMP_LATER_SOURCE_DEVICE
+    if (Dev(XDK_CDevice_Flags) & 4) {
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3D_MakeRequestedSpace
+        // The title records its own push buffer: the original counts the overflow and starts over in it.
+        const auto stack = ctx.esp;
+        GUEST_ORIG(D3D_MakeRequestedSpace)(ctx, kernel::g_base);
+        const auto result = ctx.eax;
+        ctx.esp = stack;  // the HLE return pops once
+        return result;
+#endif
+        throw std::logic_error("Recording a push buffer is unsupported");
+    }
+    return ScratchPush(std::max(a[0], a[1]));  // the bytes the caller needs and would like
+#endif
     return ScratchPush();
 }
 
@@ -1701,11 +1916,38 @@ HLE_STDCALL(D3DDevice_EnableOverlay, 1) { return 0; }
 // the front buffer, read back at the guest size, is kept for the next instance after a quick reboot, which may
 // fade from it at its first frames
 HLE_STDCALL(D3DDevice_PersistDisplay, 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
-    uint32_t front = g_buffers[0], size = R32(front + 0x10);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+#if TEMP_LATER_SOURCE_DEVICE
+    const uint32_t front = Dev(kDevFrontBuffer);
+#else
+    const uint32_t front = g_buffers[0];
+#endif
+    uint32_t size = R32(front + 0x10);
     uint32_t pitch = ((size >> 24 & 0xFF) + 1) * 64, height = (size >> 12 & 0xFFF) + 1, bytes = pitch * height;
     uint32_t data = mem::VirtualFromPhysical(R32(front + 4));
     if (g_backend) g_backend->Sync(data, bytes);
+#if TEMP_LATER_SOURCE_DEVICE
+    // Like the library: the surface kept before goes back, the copy (header, pixels at +0x40, the layout a quick
+    // reboot restores) is the title's at AvGetSavedDataAddress. DOAX copies it into its new back buffer after a Reset.
+    // The library's own Swap frees it at the first frame after a mode change.
+    if (const uint32_t old = kernel::SavedDataAddress()) {
+        mem::FreeContiguous(old);
+        kernel::SetSavedDataAddress(0);
+    }
+    const uint32_t block = mem::AllocContiguous(0x40 + bytes, 0, 0xFFFFFFFF, 0x1000);
+    if (!block) return 0x80004005u;
+    W32(block, (R32(front) & 0xFFFF0000u) | 1);
+    W32(block + 4, mem::PhysicalFromVirtual(block + 0x40));
+    W32(block + 8, 0);
+    W32(block + 0xC, R32(front + 0xC));
+    W32(block + 0x10, size);
+    {
+        auto* pixels = static_cast<char*>(HostPtr(block + 0x40));
+        auto write = temp_recomp::AdmitHostWrite(pixels, bytes);
+        std::memcpy(pixels, HostPtr(data), bytes);
+    }
+    kernel::SetSavedDataAddress(block);
+#endif
     kernel::SavePersistedDisplay(R32(front), R32(front + 0xC), size, HostPtr(data), bytes);
     LOGI("d3d: PersistDisplay, %u bytes", bytes);
     return 0;
@@ -1713,7 +1955,7 @@ HLE_STDCALL(D3DDevice_PersistDisplay, 0) {
 HLE_STDCALL(D3DDevice_FlushVertexCache, 0) { return 0; }
 
 HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     XDK_REQUIRE("native gamma CPU state",XDK_KEY(Gamma_RecordVersion),XDK_KEY(CDevice_Size),XDK_KEY(CDevice_GammaRamps),XDK_KEY(CDevice_GammaPending),XDK_KEY(CDevice_GammaCurrent),XDK_KEY(CDevice_SwapCount),XDK_DATA(D3D_Device),XDK_DATA(D3D_pDevice));
     const xdk::GammaLayout5849 layout{XDK_Gamma_RecordVersion,XDK_CDevice_Size,XDK_CDevice_GammaRamps,XDK_CDevice_GammaPending,XDK_CDevice_GammaCurrent,XDK_CDevice_SwapCount};
     xdk::RequireGammaLayout5849(layout);
@@ -1734,7 +1976,11 @@ HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
 
 #if HAS_TEMP_GammaRampPublish
 HLE_STDCALL(TEMP_GammaRampPublish, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+#if XDK_VertexShader_RecordVersion == 4134
+    XDK_REQUIRE("native gamma driver",XDK_KEY(CDevice_TileController));
+    if(a[0]!=kDevice+XDK_CDevice_TileController)  // the display driver's record, which also owns the tiles
+#else
     XDK_REQUIRE("native gamma driver",XDK_KEY(Gamma_RecordVersion),XDK_KEY(CDevice_Size),
         XDK_KEY(CDevice_GammaRamps),XDK_KEY(CDevice_GammaPending),XDK_KEY(CDevice_GammaCurrent),XDK_KEY(CDevice_SwapCount));
     xdk::RequireGammaLayout5849({XDK_Gamma_RecordVersion,XDK_CDevice_Size,XDK_CDevice_GammaRamps,
@@ -1742,6 +1988,7 @@ HLE_STDCALL(TEMP_GammaRampPublish, 2) {
     // The source miniport's ramps begin at +0x1dc. CPU slot/current/pending
     // mirrors were already published by the caller and stay untouched here.
     if(a[0]!=kDevice+XDK_CDevice_GammaRamps-0x1dc)
+#endif
         throw std::invalid_argument("Unknown native gamma driver context");
     if(!g_backend)throw std::logic_error("Native gamma display backend unavailable");
     std::array<uint8_t,xdk::kGammaRampBytes>ramp;
@@ -1758,11 +2005,23 @@ HLE_STDCALL(TEMP_GammaRampPublish, 2) {
 }
 #endif
 
+#if HAS_TEMP_D3DHdtvClock
+// The display driver's pixel clock for a 480p, 720p or 1080i mode: when a swap applies such a mode, it
+// writes the clock word to the GPU's RAMDAC (register base + 0x680680) and flips bit 0 of +0x6806A0.
+// The host swap chain owns the PC's output timing, so there is no clock to set.
+HLE_STDCALL(TEMP_D3DHdtvClock, 1) {
+    XDK_REQUIRE("native HDTV clock",XDK_KEY(CDevice_TileController));
+    if(a[0]!=kDevice+XDK_CDevice_TileController)  // the display driver's record
+        throw std::invalid_argument("Unknown native HDTV clock context");
+    return 0;
+}
+#endif
+
 // targets and presentation
 
 namespace { void RefreshNativeFvfSystem(uint16_t precision); }
 
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetRenderTarget
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetRenderTarget
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetRenderTarget));
 #endif
 namespace {
@@ -1799,13 +2058,20 @@ struct DirectTargetHost {
 } // namespace
 
 HLE_STDCALL(D3DDevice_SetRenderTarget, 2) {
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetRenderTarget
-    return InvokeDeviceCpu3925(ctx,[](X86Context&c,uint8_t*b){TargetCall3925 scope;GUEST_ORIG(D3DDevice_SetRenderTarget)(c,b);},2,
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetRenderTarget
+    const auto result=InvokeDeviceCpu3925(ctx,[](X86Context&c,uint8_t*b){TargetCall3925 scope;GUEST_ORIG(D3DDevice_SetRenderTarget)(c,b);},SOURCE_STACK_ARGS(D3DDevice_SetRenderTarget,2),
         [&]{CaptureTargets3925();CaptureDeviceCpu3925();UpdateViewportConstants();});
+#if TEMP_LATER_SOURCE_DEVICE
+    // Its surface format follows the binding as a separate packet, which the walk above consumed for the sample scale.
+    // The record still describes the complete layout.
+    g_raw_color_layout_changed=false;
+#endif
+    return result;
 #endif
     XDK_REQUIRE("native depth pitch",XDK_KEY(CDevice_Size),XDK_KEY(CDevice_DepthPitch));
     xdk::RequireDepthPitchLayout(XDK_CDevice_Size,XDK_CDevice_DepthPitch);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    RequireNoNativePushRecording("SetRenderTarget");
     Walk(Dev(kDevPush)); // Pending inline values/draws precede this direct state change.
     constexpr xdk::TargetDeviceFields fields{kDevRenderTarget, kDevDepth, kDevZScale, XDK_CDevice_DepthPitch,
         XDK_CDevice_RenderWidth, XDK_CDevice_RenderHeight,
@@ -1814,6 +2080,83 @@ HLE_STDCALL(D3DDevice_SetRenderTarget, 2) {
     xdk::SetDirectRenderTargets(g_state_data, g_inline_raster, g_raw_color_layout_changed, fields, a[0], a[1], host);
     return 0;
 }
+
+#if HAS_D3DDevice_SetRenderTargetFast
+#if !TEMP_LATER_SOURCE_DEVICE
+#error "D3DDevice_SetRenderTargetFast is only reviewed for libraries that keep their own device record"
+#endif
+// The same binding without the layout commands: the new surfaces must have the layout of the old ones.
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetRenderTargetFast));
+HLE_STDCALL(D3DDevice_SetRenderTargetFast, 3) {
+    const auto result=InvokeDeviceCpu3925(ctx,[](X86Context&c,uint8_t*b){TargetCall3925 scope;GUEST_ORIG(D3DDevice_SetRenderTargetFast)(c,b);},
+        SOURCE_STACK_ARGS(D3DDevice_SetRenderTargetFast,3),[&]{CaptureTargets3925();CaptureDeviceCpu3925();UpdateViewportConstants();});
+    g_raw_color_layout_changed=false;
+    return result;
+}
+#endif
+
+#if HAS_D3DDevice_Reset && !TEMP_SOURCE_DEVICE
+// The plain 5849 device's frame buffers are the runtime's. The library waits for the GPU, frees its frame buffers,
+// makes new ones for the new parameters, sets the display mode, binds the new back buffer and depth buffer and clears
+// both. A Reset to the same size, formats and buffer count keeps the runtime's buffers, so references the title
+// still holds stay valid; they are bound and cleared as the new ones would be. The native device does not use the
+// multisample type, the one thing Call of Duty 3's Reset changes. Another layout stops with an error.
+#if !HAS_D3DDevice_SetRenderTarget || !HAS_D3DDevice_Clear
+#error "The library's D3DDevice_Reset calls SetRenderTarget and Clear; both must be recognized"
+#endif
+HLE_STDCALL(D3DDevice_Reset, 1) {
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    const uint32_t pp = a[0];  // D3DPRESENT_PARAMETERS
+    const uint32_t w = R32(pp) ? R32(pp) : 640, h = R32(pp + 4) ? R32(pp + 4) : 480;
+    const uint32_t color_fmt = gpu::LinearColorFormat(R32(pp + 8));
+    const uint32_t buffer_count = 1 + std::min(std::max<uint32_t>(R32(pp + 12), 1), 2u);
+    const uint32_t depth_fmt = R32(pp + 0x20) ? gpu::LinearDepthFormat(R32(pp + 0x24)) : 0;
+    const uint32_t held_depth_fmt = g_depth ? SurfaceOf(g_depth).format >> 8 & 0xFF : 0;
+    LOGI("d3d: Reset %ux%u format %X buffers %u depth %X multisample %X flags %X interval %X", w, h, color_fmt,
+         buffer_count, depth_fmt, R32(pp + 0x10), R32(pp + 0x28), R32(pp + 0x30));
+    if (w != g_frame_w || h != g_frame_h || color_fmt != g_scanout_format || buffer_count != g_buffer_count ||
+        depth_fmt != held_depth_fmt) {
+        LOGE("d3d: Reset from %ux%u format %X buffers %u depth %X needs new frame buffers", g_frame_w, g_frame_h,
+             g_scanout_format, g_buffer_count, held_depth_fmt);
+        throw std::runtime_error("D3DDevice_Reset to another frame buffer layout is unsupported");
+    }
+    if (g_backend) {
+        Walk(Dev(kDevPush));
+        CompleteNativeGpuWork("device reset");
+    }
+#if XDK_VBlank_RecordVersion != 3925
+    SetRefreshRate(pp);
+#endif
+    GUEST_CALL(D3DDevice_SetRenderTarget, ctx, {Dev(kDevBackBuffer), g_depth});
+    GUEST_CALL(D3DDevice_Clear, ctx, {0, 0, 3, 0, 0x3F800000, 0});  // target and depth, black, 1.0
+    return 0;
+}
+#elif HAS_D3DDevice_Reset
+#if !TEMP_LATER_SOURCE_DEVICE
+#error "D3DDevice_Reset is only reviewed for libraries that keep their own device record and for the plain 5849 device"
+#endif
+// The library waits for the GPU, frees its frame buffers, makes new ones for the new parameters and binds them with
+// SetRenderTarget. Then the runtime takes the new buffers and frame the way CreateDevice does.
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_Reset));
+HLE_STDCALL(D3DDevice_Reset, 1) {
+    const uint32_t parameters = a[0];
+    const auto result=InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_Reset),SOURCE_STACK_ARGS(D3DDevice_Reset,1),
+        [&]{CaptureTargets3925();CaptureDeviceCpu3925();UpdateViewportConstants();});
+    if (int32_t(result) < 0) return result;
+    std::array<uint32_t, 2> size;
+    {
+        mem::BackingLease lease;
+        if (!lease.Contains(parameters, sizeof(size))) throw std::invalid_argument("Unmapped Reset parameters");
+        std::memcpy(size.data(), HostPtr(parameters), sizeof(size));
+    }
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    const auto front = AdoptSourceFramebuffers(size[0] ? size[0] : 640, size[1] ? size[1] : 480);
+    LOGI("d3d: Reset %ux%u, buffers %u, front %ux%u", g_frame_w, g_frame_h, g_buffer_count,
+         front.size ? (front.size & 0xfff) + 1 : 0, front.size ? ((front.size >> 12) & 0xfff) + 1 : 0);
+    return result;
+}
+#endif
 
 HLE_STDCALL(D3DDevice_GetBackBuffer2, 1) {
     int32_t i = int32_t(a[0]);
@@ -1847,7 +2190,7 @@ struct FramebufferDeliveryHost {
     static gpu::Surface CaptureColor(const gpu::TextureDesc& description) {
         return xdk::NativeSurfaceSource::CaptureInlineColor(description);
     }
-    static auto LockGraphics() { return std::lock_guard<std::recursive_mutex>(g_lock); }
+    static auto LockGraphics() { return std::lock_guard<temp_recomp::GuestRecursiveMutex>(g_lock); }
     static gpu::Backend* Backend() { return g_backend ? &*g_backend : nullptr; }
     static auto ReadCompletionMode() { return g_framebuffer_mode.Read(); }
     static xdk::FramebufferMode::Snapshot ReadMode() { return {g_frame_w, g_frame_h, g_scanout_format}; }
@@ -1857,6 +2200,7 @@ struct FramebufferDeliveryHost {
     static unsigned PresentCount() { return g_presents.load(); }
     static void SplashFirstFrame() { app::SplashFirstFrame(); }
     static void FinishHandover() { CompleteNativeGpuWork("native handover"); app::FinishHandover(); }
+    static void FinishCompletedHandover() { app::FinishHandover(); }
     static void Pace() { app::Pace(); }
     static void MarkPresented() { ++g_presents; kernel::SetSavedDataAddress(0); }
     static void TracePresented(uint32_t physical, const gpu::Surface& front) {
@@ -1874,20 +2218,39 @@ void PresentFramebufferOffset(uint32_t physical) {
 
 } // namespace d3d
 
+// the ramp SetGammaRamp, inlined or original, left for the vertical blank that shows this swap
+static void ApplyPendingGamma() {
+    if (!g_backend || XDK_CDevice_GammaPending == xdk::kUnknown || XDK_CDevice_GammaRamps == xdk::kUnknown) return;
+    // the slot an inlined SetGammaRamp writes does not always match this swap's parity, so take
+    // whichever slot is pending, the one for this swap last
+    uint32_t cur = Dev(kDevSwapCount) & 1;
+    for (uint32_t k = 0; k < 2; k++) {
+        uint32_t i = (cur + 1 + k) & 1;
+        if (Dev(XDK_CDevice_GammaPending + i * 4) == 1) {
+            SetDev(XDK_CDevice_GammaPending + i * 4, 0);
+            g_backend->SetGamma(static_cast<const uint8_t*>(HostPtr(kDevice + XDK_CDevice_GammaRamps + i * 0x300)));
+        }
+    }
+}
+
+#if TEMP_LATER_SOURCE_DEVICE
+#include "xdk/swap_4134.inc"
+#endif
 HLE_STDCALL(D3DDevice_Swap, 1) {
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
     // anything drawn over it right after
     if (app::HandingOver() && g_presents >= 2) {
         {
-            std::lock_guard<std::recursive_mutex> lock(g_lock);
+            std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
             Walk(Dev(kDevPush)); // Drain the last pending picture before handover.
             if (diag::Perf()) LOG_FIRST(4, "native GPU flush caller: handover return %08X", R32(ctx.esp));
             if (g_backend) CompleteNativeGpuWork("swap handover");
         }
         app::FinishHandover();
     }
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    RequireNoNativePushRecording("Swap");
     Walk(Dev(kDevPush)); // Publish pending draws before gamma, presentation and buffer rotation.
     if(const auto changed=temp_recomp::RuntimeInlineConstantControl().Poll())
         LOGR("native constant comparison policy: %s",temp_recomp::InlineConstantPolicyName(*changed));
@@ -1902,22 +2265,13 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     d3d::PollNativePreparationComparison();
     d3d::PollNativePrimitiveCaptureComparison();
     d3d::PollDynamicRows();
+#if TEMP_LATER_SOURCE_DEVICE
+    return SwapSourceDevice(ctx, a[0]);
+#else
     g_presents++;
     // the kept display is shown until the title presents its own
     kernel::SetSavedDataAddress(0);
-    // the ramp an inlined SetGammaRamp left for the vertical blank that shows this swap
-    if (g_backend && XDK_CDevice_GammaPending != xdk::kUnknown && XDK_CDevice_GammaRamps != xdk::kUnknown) {
-        // the slot an inlined SetGammaRamp writes does not always match this swap's parity, so take
-        // whichever slot is pending, the one for this swap last
-        uint32_t cur = Dev(kDevSwapCount) & 1;
-        for (uint32_t k = 0; k < 2; k++) {
-            uint32_t i = (cur + 1 + k) & 1;
-            if (Dev(XDK_CDevice_GammaPending + i * 4) == 1) {
-                SetDev(XDK_CDevice_GammaPending + i * 4, 0);
-                g_backend->SetGamma(static_cast<const uint8_t*>(HostPtr(kDevice + XDK_CDevice_GammaRamps + i * 0x300)));
-            }
-        }
-    }
+    ApplyPendingGamma();
     // The native backend paces the actual display after queued draw preparation.
     // Keep the headless/null-backend cadence without waiting twice when rendering.
     if (g_backend) {
@@ -1942,10 +2296,15 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     uint32_t n = Dev(kDevSwapCount) + 1;
     SetDev(kDevSwapCount, n);
     return n;
+#endif
 }
 
 HLE_STDCALL(D3DDevice_Clear, 6) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+#if TEMP_SOURCE_DEVICE_5849
+    RequireNoPushRecording("Clear");
+#endif
+    RequireNoNativePushRecording("Clear");
     Walk(Dev(kDevPush)); // Earlier inline draws must precede this native operation.
     // Direct API clears do not publish the original packed register values.
     // Require fresh raw parameters instead of accidentally reusing stale ones.
@@ -1959,32 +2318,39 @@ HLE_STDCALL(D3DDevice_Clear, 6) {
         if (temp_recomp::IsF24Depth(format))
             z = temp_recomp::StoreF24DepthCode(temp_recomp::SourceF24ClearCode(x87_load32(a[4])));
     }
-    if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], z, a[5]);
+    const auto samples = xdk::SampleClearRects(g_state, a[0], rects);
+    if (g_backend && samples.empty()) g_backend->Clear(g_state, a[0], rects, a[2], a[3], z, a[5]);
+    else if (g_backend) g_backend->Clear(g_state, uint32_t(samples.size()),
+        reinterpret_cast<const uint8_t*>(samples.data()), a[2], a[3], z, a[5]);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_CopyRects, 5) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+#if TEMP_SOURCE_DEVICE_5849
+    RequireNoPushRecording("CopyRects");
+#endif
+    RequireNoNativePushRecording("CopyRects");
     Walk(Dev(kDevPush)); // Earlier inline draws must precede this native operation.
     if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
     return 0;
 }
 
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetViewport
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetViewport
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetViewport));
 #endif
 HLE_STDCALL(D3DDevice_SetViewport, 1) {
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetViewport
-    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetViewport),1,[&]{CaptureDeviceCpu3925();UpdateViewportConstants();});
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetViewport
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetViewport),SOURCE_STACK_ARGS(D3DDevice_SetViewport,1),[&]{CaptureDeviceCpu3925();UpdateViewportConstants();});
 #endif
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     CommitNativeProjection(ctx,[&](auto&m){m.ValidateViewportRequest(a[0]);xdk::UpdateDeviceViewportRequest(NativeViewportLayout(),m,a[0],ctx.fcw);});
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_SetScissors, 3) {
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     CommitNativeProjection(ctx,[&](auto&m){m.ValidateScissorRequest(a[0],a[2]);xdk::UpdateDeviceScissors(NativeScissorLayout(),m,a[0],a[1],a[2],ctx.fcw);});
     return 0;
@@ -1992,7 +2358,7 @@ HLE_STDCALL(D3DDevice_SetScissors, 3) {
 
 
 HLE_STDCALL(D3DDevice_SetScreenSpaceOffset, 2) {
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     Walk(Dev(kDevPush));
     XDK_REQUIRE("native screen-space offset",XDK_DATA(D3D_ScreenSpaceOffsetBias),XDK_KEY(CDevice_ScreenSpaceOffset));
     const xdk::ScreenOffsetLayout layout{kDevice,XDK_CDevice_Size,XDK_CDevice_ScreenSpaceOffset,SYM(D3D_ScreenSpaceOffsetBias)};
@@ -2006,7 +2372,7 @@ HLE_STDCALL(D3DDevice_SetScreenSpaceOffset, 2) {
 // render states
 
 HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     // Consume earlier draws before changing native state or source readback.
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     uint32_t method = a[0] & 0x1FFC, value = a[1];
@@ -2016,7 +2382,7 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
 
 HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
     if(a[0]>=gpu::kRsMax)return 0;
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     // Consume earlier draws before changing native state or source readback.
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     uint32_t rs = a[0], v = a[1];
@@ -2039,7 +2405,7 @@ HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
 
 #define COMPLEX_STATE(name, rs)                       \
     HLE_STDCALL(D3DDevice_SetRenderState_##name, 1) { \
-        std::lock_guard<std::recursive_mutex> lock(g_lock); \
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock); \
         const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending); \
         SetComplex(rs, a[0]);                         \
         return 0;                                     \
@@ -2052,7 +2418,7 @@ COMPLEX_STATE(BackFillMode, gpu::kRsBackFillMode)
 COMPLEX_STATE(TwoSidedLighting, gpu::kRsTwoSidedLighting)
 COMPLEX_STATE(NormalizeNormals, gpu::kRsNormalizeNormals)
 HLE_STDCALL(D3DDevice_SetRenderState_ZEnable, 1) {
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     const auto previous=R32(kRenderState+gpu::kRsZEnable*4);
     SetComplex(gpu::kRsZEnable,a[0]);UpdateNativeDepthMode(ctx,previous,a[0]);return 0;
@@ -2095,11 +2461,12 @@ xdk::TextureCoordinateMetadata5849 NativeTextureCoordinateMetadata(){
 }
 uint32_t StoreNativeTextureState(uint32_t stage,uint32_t type,uint32_t value){
     if(stage>=4||type>=gpu::kTssCount)throw std::invalid_argument("Invalid native texture state");
-    std::lock_guard<std::recursive_mutex>lock(g_lock);RequireNativeTextureStateLayout();if(type==31)return 0;
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);RequireNativeTextureStateLayout();if(type==31)return 0;
     const auto metadata=type==gpu::kTssTexCoordIndex?NativeTextureCoordinateMetadata():xdk::TextureCoordinateMetadata5849{};
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     g_inline_textures.ApiSampler(stage,type);
     g_inline_textures.ApiBump(stage,type);
+    if (type == gpu::kTssAlphaKill) g_inline_textures.ApiAlphaKill(stage);
     W32(kTextureState+(stage*kStageStates+type)*4,value);
     if(type==gpu::kTssTexCoordIndex){const auto shadow=xdk::PlanTextureCoordinate5849(stage,value,Dev(metadata.mask_offset),R32(kDirtyFlags));
         *static_cast<uint8_t*>(HostPtr(metadata.selection+stage))=shadow.selection;SetDev(metadata.mask_offset,shadow.mask);W32(kDirtyFlags,shadow.dirty);
@@ -2119,28 +2486,51 @@ HLE_STDCALL(D3DDevice_SetTextureStageStateNotInline, 3) {return StoreNativeTextu
 
 // Source API transform numbers are decoded at this boundary. The device copy
 // remains unchanged: GetTransform reads it, including all four world matrices.
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetTransform
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetTransform
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetTransform));
 #endif
+#ifndef HAS_D3DDevice_GetVisibilityTestResult
+#define HAS_D3DDevice_GetVisibilityTestResult 0
+#endif
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_GetVisibilityTestResult
+// (index, result pointer, time stamp pointer). The hardware writes a report once the draws before it finish, without
+// the CPU; here reports are written when the runtime looks. A title can wait for one with nothing but this call in its
+// loop (DOAX's sun test right after EndVisibilityTest), so when the library's own body finds the slot incomplete and
+// the commands have ended a report that is not written yet, the oldest one is waited for on the GPU and written, and
+// the body reads the slot again. With nothing outstanding the library's answer stands, D3DERR_TESTINCOMPLETE too.
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_GetVisibilityTestResult));
+HLE_STDCALL(D3DDevice_GetVisibilityTestResult, 3) {
+    constexpr uint32_t kTestIncomplete = 0x88760828u;
+    for (;;) {
+        const uint32_t result = InvokeDeviceCpu3925(ctx, GUEST_ORIG(D3DDevice_GetVisibilityTestResult),
+            SOURCE_STACK_ARGS(D3DDevice_GetVisibilityTestResult, 3), [] {}, PollNativeVisibilityReports);
+        if (result != kTestIncomplete) return result;
+        temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+        if (!g_backend || !g_visibility_reports.Outstanding()) return result;
+        g_visibility_reports.WaitOldest(*g_backend, PublishNativeVisibilityReport);
+    }
+}
+#endif
 HLE_STDCALL(D3DDevice_SetTransform, 2) {
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetTransform
-    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetTransform),2,[&]{CaptureDeviceCpu3925();});
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetTransform
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetTransform),SOURCE_STACK_ARGS(D3DDevice_SetTransform,2),[&]{CaptureDeviceCpu3925();});
 #endif
     const uint32_t type=a[0];if(type>=10)return 0;
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     CommitNativeProjection(ctx,[&](auto&m){m.ValidateMatrix(a[1]);xdk::UpdateDeviceTransform(NativeProjectionLayout(),m,type,a[1],ctx.fcw);});
     return 0;
 }
 
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetMaterial
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetMaterial
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetMaterial));
 #endif
 HLE_STDCALL(D3DDevice_SetMaterial, 1) {
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetMaterial
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetMaterial
     return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetMaterial),1,[&]{CaptureLightingCpu3925();});
 #endif
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     // Earlier inline draws retain the state from before this native update.
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     Load(g_state.material, a[0]);
@@ -2148,7 +2538,7 @@ HLE_STDCALL(D3DDevice_SetMaterial, 1) {
 }
 
 // The older CPU owns sparse indices,default creation and enabled-list order.
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetLight
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetLight
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetLight));
 HLE_STDCALL(D3DDevice_SetLight, 2) {
     return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetLight),2,[&]{CaptureLightingCpu3925();});
@@ -2158,13 +2548,13 @@ HLE_STDCALL(D3DDevice_SetLight, 2) {
 HLE_WRAP(D3DDevice_SetLight, 2) {
     uint32_t i = a[0], l = a[1];
     if (i < 8 && l) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
         Set(g_state.lights[i],xdk::ReadLight(HostPtr(l)));
     }
 }
 #endif
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_LightEnable
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_LightEnable
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_LightEnable));
 HLE_STDCALL(D3DDevice_LightEnable, 2) {
     return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_LightEnable),2,[&]{CaptureLightingCpu3925();});
@@ -2173,7 +2563,7 @@ HLE_STDCALL(D3DDevice_LightEnable, 2) {
 HLE_WRAP(D3DDevice_LightEnable, 2) {
     uint32_t i = a[0], on = a[1];
     if (i < 8) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
         Set(g_state.light_enable, on ? g_state.light_enable | 1u << i : g_state.light_enable & ~(1u << i));
     }
@@ -2216,7 +2606,7 @@ void ReleaseNativeBinding(X86Context&ctx,uint32_t resource,const xdk::BindingMet
 }
 
 HLE_STDCALL(D3DDevice_SetTexture, 2) {
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     if(a[0]>=4)throw std::invalid_argument("Invalid native texture stage");RequireNativeBindingLayout();
     const auto metadata=NativeBindingMetadata(xdk::BindingKind5849::Texture);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
@@ -2231,7 +2621,7 @@ HLE_STDCALL(D3DDevice_SetTexture, 2) {
 
 // SetPalette(stage, palette): the colours a P8 texture of the stage looks up
 HLE_STDCALL(D3DDevice_SetPalette, 2) {
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     if(a[0]>=4)throw std::invalid_argument("Invalid native palette stage");RequireNativeBindingLayout();
     const auto metadata=NativeBindingMetadata(xdk::BindingKind5849::Palette);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
@@ -2243,7 +2633,7 @@ HLE_STDCALL(D3DDevice_SetPalette, 2) {
 // SwitchTexture(method, data, format), fastcall: a swizzled texture of the bound one's shape replaces it. It is
 // bound through a header of the stage's own holding the bound texture's fields with the new data and format.
 HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     // Earlier draws keep their bindings, including headers released or reused below.
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     // texture methods from 0x1B00, 0x40 per stage
@@ -2257,26 +2647,27 @@ HLE_FASTCALL(D3DDevice_SwitchTexture, 1) {
     return 0;
 }
 
-#if XDK_VertexShader_RecordVersion == 3925
+#if TEMP_SOURCE_DEVICE
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetStreamSource));
 #if TEMP_RECOMP_NATIVE_INDEXED_PACKER
 namespace d3d { namespace { static void GuardIndexedStreamPrefix3925(); } }
 #endif
 #endif
 HLE_STDCALL(D3DDevice_SetStreamSource, 3) {
-#if XDK_VertexShader_RecordVersion == 3925
+#if TEMP_SOURCE_DEVICE
 #if TEMP_RECOMP_NATIVE_INDEXED_PACKER
     temp_recomp::IndexedSourceCallScope::MaterializeForAccess(ctx.esp,16);
 #endif
-    if(a[0]>=16)throw std::invalid_argument("Invalid older native vertex stream");
+    const uint32_t index=a[0];  // a register argument does not survive the original
+    if(index>=16)throw std::invalid_argument("Invalid older native vertex stream");
 #if TEMP_RECOMP_NATIVE_INDEXED_PACKER
-    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetStreamSource),3,
-        [&]{CaptureStreamCpu3925(a[0]);},GuardIndexedStreamPrefix3925);
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetStreamSource),SOURCE_STACK_ARGS(D3DDevice_SetStreamSource,3),
+        [&]{CaptureStreamCpu3925(index);},GuardIndexedStreamPrefix3925);
 #else
-    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetStreamSource),3,[&]{CaptureStreamCpu3925(a[0]);});
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetStreamSource),SOURCE_STACK_ARGS(D3DDevice_SetStreamSource,3),[&]{CaptureStreamCpu3925(index);});
 #endif
 #else
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     if(a[0]>=16)throw std::invalid_argument("Invalid native vertex stream");RequireNativeBindingLayout();
     const auto metadata=NativeBindingMetadata(xdk::BindingKind5849::Stream);
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
@@ -2285,7 +2676,8 @@ HLE_STDCALL(D3DDevice_SetStreamSource, 3) {
     const uint32_t previous_stride=R32(at+XDK_Stream_Stride);
     W32(at+XDK_Stream_Stride,stride);W32(at+XDK_Stream_Buffer,buffer);
     W32(kDirtyFlags,xdk::StreamBindingDirty5849(R32(kDirtyFlags),previous_stride,stride));
-    Set(g_state.streams[n],{buffer,stride});g_inline_vertex_inputs.ApiStreams();return 0;
+    if(g_direct_inputs.active)g_direct_inputs.regular[n]={buffer,stride};else Set(g_state.streams[n],{buffer,stride});
+    g_inline_vertex_inputs.ApiStreams();return 0;
 #endif
 }
 
@@ -2300,7 +2692,7 @@ extern "C" void temp_recomp_observed_stream_3925(X86Context&,uint8_t*)
 
 HLE_STDCALL(D3DDevice_SetIndices, 2) {
     XDK_REQUIRE("d3d", XDK_DATA(D3D_IndexData));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     // Earlier draws keep their bindings, including headers released or reused below.
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
     uint32_t ib = a[0];
@@ -2312,18 +2704,32 @@ HLE_STDCALL(D3DDevice_SetIndices, 2) {
     Release(ctx, old);
     Set(g_state.index_buffer, ib);
     Set(g_state.index_data, ib ? R32(ib + 4) : 0);
-    Set(g_state.base_vertex, a[1]);
+    Set(g_state.base_vertex, g_direct_inputs.active ? 0u : a[1]);
     return 0;
 }
 
 // shaders
 
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_CreateVertexShader
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_CreateVertexShader));
+#endif
 HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t decl = a[0], func = a[1], out = a[2];
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_CreateVertexShader
+    // Link-time code generation copies the delete into the title, which then frees the record through its own
+    // allocator. So the original makes the record and the native shader goes with the handle, deleted or not, until
+    // the next record at that address takes its place. The original reads no device state.
+    const auto stack = ctx.esp;
+    GUEST_ORIG(D3DDevice_CreateVertexShader)(ctx, kernel::g_base);
+    if (ctx.esp != stack + 5 * 4) throw std::logic_error("Vertex shader creation stack contract changed");
+    ctx.esp = stack;
+    const uint32_t created = ctx.eax;
+    if (int32_t(created) < 0) return created;
+#endif
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     auto vs = std::make_shared<gpu::VertexShader>();
     XDK_REQUIRE("native shader records",XDK_KEY(VertexShader_RecordVersion));
-    if(XDK_VertexShader_RecordVersion!=5849&&XDK_VertexShader_RecordVersion!=3925)
+    if(XDK_VertexShader_RecordVersion!=5849&&!TEMP_SOURCE_DEVICE)
         throw std::invalid_argument("Native shader record layout is unsupported");
     if(decl)vs->decl=xdk::ReadVertexDeclaration([&](size_t n){return R32(decl+uint32_t(n)*4);});
     if (func) {
@@ -2353,19 +2759,39 @@ HLE_STDCALL(D3DDevice_CreateVertexShader, 4) {
         if(prepare) g_graphics_device.PrepareVertexShader(*vs);
     }catch(...) {LOG_FIRST(1,"native shader preparation unavailable; ordinary compilation retained");}
 
+#if TEMP_SOURCE_DEVICE_5849
+    vs->handle = R32(out);
+    if (g_vs.contains(vs->handle)) g_immediate_shader_views.EraseHandle(vs->handle);
+    g_vs[vs->handle] = vs;
+#else
     uint32_t rec = mem::AllocSystem(uint32_t(record.words.size()*4),16);
     if(!rec)return 0x8007000e;
     std::memcpy(HostPtr(rec),record.words.data(),record.words.size()*4);
     vs->handle = rec | 1;
     g_vs[vs->handle] = vs;
     W32(out, vs->handle);
+#endif
     LOG_FIRST(64, "d3d: vertex shader %08X, %zu decl tokens, %zu instructions, type %X", vs->handle, vs->decl.size(),
               xdk::SourceVertexWords(*vs).size() / 4, vs->program_type);
     return 0;
 }
 
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_DeleteVertexShader
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_DeleteVertexShader));
+#endif
 HLE_STDCALL(D3DDevice_DeleteVertexShader, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_DeleteVertexShader
+    const uint32_t handle = a[0];
+    if (R32(handle & ~1u) == 1) {
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+        g_immediate_shader_views.EraseHandle(handle);
+        g_vs.erase(handle);
+    }
+    GUEST_ORIG(D3DDevice_DeleteVertexShader)(ctx, kernel::g_base);
+    ctx.esp -= (SOURCE_STACK_ARGS(D3DDevice_DeleteVertexShader, 1) + 1) * 4;
+    return ctx.eax;
+#else
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     auto it = g_vs.find(a[0]);
     if (it != g_vs.end()) {
         const uint32_t record=a[0]&~1u,references=R32(record)-1;
@@ -2373,11 +2799,12 @@ HLE_STDCALL(D3DDevice_DeleteVertexShader, 1) {
         if(!references){g_immediate_shader_views.EraseHandle(a[0]);mem::FreeSystem(record);g_vs.erase(it);}
     }
     return 0;
+#endif
 }
 
 // (handle, data, size in and out): the program as it was given, the size alone without data or room
 HLE_STDCALL(D3DDevice_GetVertexShaderFunction, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     auto it = g_vs.find(a[0]);
     const std::span<const uint32_t> program=it==g_vs.end()?std::span<const uint32_t>{}:xdk::SourceVertexWords(*it->second);
     uint32_t words = uint32_t(program.size());
@@ -2517,8 +2944,58 @@ void MirrorShaderSelection(uint32_t handle,uint32_t first){
     }
     SetDev(XDK_CDevice_VertexProgramStart,first);g_inline_vertex_selection.ApiSelected(first);
 }
+#if HAS_D3D_DirectVertexShader && HAS_D3DDevice_SelectVertexShaderDirect
+// The direct functions' record (D3D_DirectVertexShader, found in SelectVertexShaderDirect). Both direct bodies are
+// checked once to write its rows and continue in the functions replaced here.
+uint32_t DirectVertexRecord(){
+    static const uint32_t record=[]{
+        const uint32_t at=SYM(D3D_DirectVertexShader);
+        auto check=[&](uint32_t entry,bool input){
+            mem::BackingLease lease;
+            if(!lease.Contains(entry,0x37)||!lease.Contains(at,0x114))throw std::invalid_argument("Unmapped direct vertex input record/producer");
+            return xdk::DirectVertexProducerTarget5849({static_cast<const uint8_t*>(HostPtr(entry)),0x37},entry,at,input);
+        };
+        if(check(SYM(D3DDevice_SelectVertexShaderDirect),false)!=SYM(D3DDevice_SelectVertexShader))
+            throw std::invalid_argument("Direct vertex shader selection continues in an unknown function");
+#if HAS_D3DDevice_SetVertexShaderInputDirect
+        if(check(SYM(D3DDevice_SetVertexShaderInputDirect),true)!=SYM(D3DDevice_SetVertexShaderInput))
+            throw std::invalid_argument("Direct vertex inputs continue in an unknown function");
+#endif
+        return at;
+    }();
+    return record;
+}
+// The record's rows as a declaration. Titles switch between a few tables at every draw, so equal rows keep one
+// immutable owner (bounded).
+std::shared_ptr<gpu::VertexShader> DirectRecordDeclaration(){
+    const uint32_t record=DirectVertexRecord();
+    xdk::VertexInputTable5849 table;
+    {
+        mem::BackingLease lease;
+        if(!lease.Contains(record,0x114))throw std::invalid_argument("Unmapped direct vertex input record");
+        if(R32(record+4)&1)throw std::invalid_argument("Native input-table state/read-write mode is unsupported");
+        std::memcpy(table.data(),HostPtr(record+0x14),sizeof(table));
+    }
+    static std::unordered_map<uint64_t,std::pair<xdk::VertexInputTable5849,std::shared_ptr<gpu::VertexShader>>> owners;
+    const uint64_t key=gpu::Hash(table.data(),sizeof(table));
+    if(auto it=owners.find(key);it!=owners.end()&&it->second.first==table)return it->second.second;
+    auto declaration=xdk::CaptureVertexInputTable5849(table,record|1u);
+    if(owners.size()>=256)owners.clear();
+    owners[key]={table,declaration};
+    return declaration;
+}
+// The title's table copied into the record as the direct functions do; exact aliasing only, as TEMP_VertexInputSelect.
+void CopyDirectRows(uint32_t record,uint32_t pointer){
+    const uint32_t destination=record+0x14,bytes=sizeof(xdk::VertexInputTable5849);
+    mem::BackingLease lease;
+    if(!lease.Contains(pointer,bytes)||!lease.Contains(destination,bytes))throw std::invalid_argument("Unmapped direct vertex input table");
+    if(pointer!=destination&&uint64_t(pointer)<uint64_t(destination)+bytes&&uint64_t(destination)<uint64_t(pointer)+bytes)
+        throw std::invalid_argument("Partially overlapping direct vertex input table");
+    std::memmove(HostPtr(destination),HostPtr(pointer),bytes);
+}
+#endif
 std::shared_ptr<gpu::VertexShader> ResolveNativeVertexDeclaration(uint32_t handle){
-#if HAS_D3D_VertexInputShader
+#if HAS_D3D_VertexInputShader && HAS_TEMP_VertexInputSelect
     if(handle==(SYM(D3D_VertexInputShader)|1u)){
         XDK_REQUIRE("native input-table record",XDK_DATA(D3D_VertexInputShader),XDK_DATA(TEMP_VertexInputSelect));
         xdk::VertexInputTable5849 table;
@@ -2532,6 +3009,9 @@ std::shared_ptr<gpu::VertexShader> ResolveNativeVertexDeclaration(uint32_t handl
         }
         return xdk::CaptureVertexInputTable5849(table,handle);
     }
+#endif
+#if HAS_D3D_DirectVertexShader && HAS_D3DDevice_SelectVertexShaderDirect
+    if(handle==(SYM(D3D_DirectVertexShader)|1u))return DirectRecordDeclaration();
 #endif
     auto it=g_vs.find(handle);
     if(it==g_vs.end())throw std::invalid_argument("Unknown native vertex declaration handle");
@@ -2552,14 +3032,14 @@ uint32_t SelectNativeVertexShader(uint32_t handle,uint32_t first,std::shared_ptr
 }
 
 }
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetVertexShader
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetVertexShader
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetVertexShader));
 #endif
 HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
-#if XDK_VertexShader_RecordVersion == 3925 && HAS_D3DDevice_SetVertexShader
-    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetVertexShader),1,[&]{CaptureDeviceCpu3925(true);});
+#if TEMP_SOURCE_DEVICE && HAS_D3DDevice_SetVertexShader
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetVertexShader),SOURCE_STACK_ARGS(D3DDevice_SetVertexShader,1),[&]{CaptureDeviceCpu3925(true);});
 #endif
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     RequireNativeShaderSelection();
     const uint32_t h=a[0];std::shared_ptr<gpu::VertexShader>source;
     if(h&1)source=ResolveNativeVertexDeclaration(h);
@@ -2594,7 +3074,7 @@ namespace {
 // Preserve order when an inlined packet writer and a native XDK setter are
 // mixed: earlier scratch writes must not overwrite this newer direct update.
 void ApplyNativeVsConstants(uint32_t reg, uint32_t src, uint32_t count) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if(diag::Perf()) {
         temp_recomp::RecordSourceGraphics(temp_recomp::SourceGraphicsMetric::NativeConstantCalls);
         temp_recomp::RecordSourceGraphics(temp_recomp::SourceGraphicsMetric::NativeConstantVectors,
@@ -2608,22 +3088,36 @@ void ApplyNativeVsConstants(uint32_t reg, uint32_t src, uint32_t count) {
         });
     if(count)g_inline_constants.Observe(reg,count<=UINT32_MAX/4?count*4:UINT32_MAX);
 }
+
+// The library's CPU copy of the constants (D3D_VertexShaderConstants, 16 bytes a register), as the original setters
+// write it: CreateStateBlock and CaptureStateBlock copy it, ApplyStateBlock sends that copy back to the GPU. A title
+// that sets a constant once and saves and restores its state around D3DX effect passes otherwise gets zeros back
+// (Midnight Club 3's bone index scale, c9: every vertex took the first bone).
+void MirrorNativeVsConstants(uint32_t reg, uint32_t src, uint32_t dwords) {
+    XDK_REQUIRE("native shader constant mirror", XDK_DATA(D3D_VertexShaderConstants));
+    if(!dwords)return;
+    if(reg>=kVscCount||dwords>(kVscCount-reg)*4)throw std::out_of_range("Vertex shader constants outside the library's copy");
+    std::memmove(HostPtr(SYM(D3D_VertexShaderConstants)+reg*16),HostPtr(src),size_t(dwords)*4);
+}
 }
 
-// (register, source, dword count) in ecx/edx/stack: the guest original also copies
-// the data into the fast-constant scratch at 0x259AE0 before tail-calling
-// SetVertexShaderConstantNotInlineFast; the host only needs its own constant copy.
+// (register, source, dword count) in ecx/edx/stack. The original copies the dwords into the library's constant copy
+// unless the device is pure, then tail-calls SetVertexShaderConstantNotInlineFast, which writes only the GPU's.
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1Fast, 1) {
+    if(!(Dev(XDK_CDevice_Flags)&0x10))MirrorNativeVsConstants(a[0], a[1], a[2]);
     ApplyNativeVsConstants(a[0], a[1], a[2] / 4);
     return 0;
 }
 
+// The inline setters write the library's copy on every device, pure or not.
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant1, 0) {
+    MirrorNativeVsConstants(a[0], a[1], 4);
     ApplyNativeVsConstants(a[0], a[1], 1);
     return 0;
 }
 
 HLE_FASTCALL(D3DDevice_SetVertexShaderConstant4, 0) {
+    MirrorNativeVsConstants(a[0], a[1], 16);
     ApplyNativeVsConstants(a[0], a[1], 4);
     return 0;
 }
@@ -2634,7 +3128,7 @@ HLE_FASTCALL(D3DDevice_SetVertexShaderConstantNotInlineFast, 1) {
 }
 
 HLE_STDCALL(D3DDevice_LoadVertexShader, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);RequireNativeShaderSelection();
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);RequireNativeShaderSelection();
     auto it=g_vs.find(a[0]);if(it==g_vs.end())throw std::invalid_argument("Unknown native vertex shader upload handle");
     RequireNativeShaderUpload(*it->second);
     Walk(Dev(kDevPush));g_shader_bindings.Load(*it->second,a[1],NativeProgramFactory);
@@ -2642,13 +3136,21 @@ HLE_STDCALL(D3DDevice_LoadVertexShader, 2) {
     if(g_shader_bindings.Active())Set(g_state.vs,g_shader_bindings.Selected());
     return 0;
 }
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_SelectVertexShader
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SelectVertexShader));
+#endif
 HLE_STDCALL(D3DDevice_SelectVertexShader, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+#if TEMP_SOURCE_DEVICE_5849 && HAS_D3DDevice_SelectVertexShader
+    const bool declares=a[0]!=0;
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SelectVertexShader),SOURCE_STACK_ARGS(D3DDevice_SelectVertexShader,2),
+        [&]{CaptureDeviceCpu3925(declares);});
+#endif
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     return SelectNativeVertexShader(a[0],a[1]);
 }
 #if HAS_TEMP_VertexInputSelect
 HLE_STDCALL(TEMP_VertexInputSelect, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);RequireNativeShaderSelection();
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);RequireNativeShaderSelection();
     const uint32_t first=a[0],pointer=a[1];
     if(first>=XDK_VertexProgram_Slots)throw std::out_of_range("Native program entry exceeds slot storage");
     if(!pointer)return SelectNativeVertexShader(0,first);
@@ -2674,11 +3176,165 @@ HLE_STDCALL(TEMP_VertexInputSelect, 2) {
     return SelectNativeVertexShader(record|1u,first,std::move(declaration));
 }
 #endif
+#if HAS_D3DDevice_LoadVertexShaderProgram
+// D3DDevice_LoadVertexShaderProgram(function, address): LoadVertexShader's upload from the title's own program
+// words (header: type in the low word, instruction count in the high word), not a created shader. A program
+// loaded again from unchanged words keeps its owner (bounded).
+std::shared_ptr<gpu::VertexShader> LoadedVertexProgram(uint32_t function){
+    static std::unordered_map<uint32_t,std::shared_ptr<gpu::VertexShader>> programs;
+    uint32_t header;std::vector<uint32_t> words;
+    {
+        mem::BackingLease lease;
+        if(!lease.Contains(function,4))throw std::invalid_argument("Unmapped native vertex program");
+        header=R32(function);const uint32_t count=header>>16;
+        if(count>XDK_VertexProgram_Slots)throw std::out_of_range("Native vertex program exceeds slot storage");
+        if(!lease.Contains(function+4,count*16))throw std::invalid_argument("Unmapped native vertex program");
+        const auto* at=static_cast<const uint32_t*>(HostPtr(function+4));
+        if(auto it=programs.find(function);it!=programs.end()&&it->second->program_type==(header&0xFFFF)){
+            const auto old=xdk::SourceVertexWords(*it->second);
+            if(old.size()==size_t(count)*4&&!std::memcmp(old.data(),at,size_t(count)*16))return it->second;
+        }
+        words.assign(at,at+size_t(count)*4);
+    }
+    auto program=std::make_shared<gpu::VertexShader>();program->program_type=header&0xFFFF;program->program=std::move(words);
+    xdk::CaptureVertexProgram(*program,true,g_backend&&g_backend->SupportsHostVertexPrograms());
+    if(!program->native_program)throw std::invalid_argument("Native vertex program is unsupported;source fallback is unavailable");
+    if(programs.size()>=1024)programs.clear();
+    programs[function]=program;return program;
+}
+HLE_STDCALL(D3DDevice_LoadVertexShaderProgram, 2) {
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);RequireNativeShaderSelection();
+    if(a[1]>=XDK_VertexProgram_Slots)throw std::out_of_range("Native program entry exceeds slot storage");
+    auto source=LoadedVertexProgram(a[0]);
+    Walk(Dev(kDevPush));g_shader_bindings.Load(*source,a[1],NativeProgramFactory);
+    PublishShaderUpload(*source,a[1]);
+    if(g_shader_bindings.Active())Set(g_state.vs,g_shader_bindings.Selected());
+    return 0;
+}
+#endif
+#if HAS_D3D_DirectVertexShader && HAS_D3DDevice_SelectVertexShaderDirect
+// D3DDevice_SelectVertexShaderDirect(rows, address): the rows go into the direct record, then SelectVertexShader.
+HLE_STDCALL(D3DDevice_SelectVertexShaderDirect, 2) {
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);RequireNativeShaderSelection();
+    if(a[1]>=XDK_VertexProgram_Slots)throw std::out_of_range("Native program entry exceeds slot storage");
+    if(!a[0])return SelectNativeVertexShader(0,a[1]);
+    const uint32_t record=DirectVertexRecord();
+    CopyDirectRows(record,a[0]);
+    return SelectNativeVertexShader(record|1u,a[1],DirectRecordDeclaration());
+}
+#endif
+#if HAS_D3DDevice_SetVertexShaderInput
+// Undo the inputs: the stream table's bindings and base vertex apply again.
+void EndDirectInputs(){
+    if(!g_direct_inputs.active)return;
+    for(unsigned i=0;i<16;++i)Set(g_state.streams[i],g_direct_inputs.regular[i]);
+    if(g_direct_inputs.combined&&g_state.vs==g_direct_inputs.combined)Set(g_state.vs,g_direct_inputs.selected);
+    g_direct_inputs={};
+    Set(g_state.base_vertex,Dev(kDevBaseVertex));g_inline_vertex_inputs.Reset();
+}
+// A {buffer, stride, offset} input as a stream: its data from the buffer's address plus the offset, read through
+// the whole guest window, as the original sent the address at this call.
+gpu::State::Stream DirectStream(const xdk::DirectStreamInput5849& input){
+    static const gpu::VertexMemoryWindow window{static_cast<const uint8_t*>(HostPtr(0)),uint64_t(1)<<32};
+    const uint32_t at=mem::VirtualFromPhysical(R32(input.buffer+4))+input.offset;
+    return {input.buffer,input.stride,static_cast<const uint8_t*>(HostPtr(at)),&window};
+}
+// The original's release of a held buffer (0x4983E8): the device time stamped, one device reference dropped, the
+// buffer destroyed when no reference is left.
+void ReleaseDirectInput(X86Context& ctx,uint32_t buffer){
+    W32(buffer+8,Dev(XDK_CDevice_Time));const uint32_t common=R32(buffer)-0x80000;W32(buffer,common);
+    if(!(common&0x78ffff))CallGuest(ctx,SYM(D3D_ResourceDestroy),{buffer});
+}
+// D3DDevice_SetVertexShaderInput(handle, count, inputs), as the original orders its device writes.
+uint32_t SetNativeVertexInput(X86Context& ctx,uint32_t handle,uint32_t count,uint32_t inputs){
+    XDK_REQUIRE("native direct vertex inputs",XDK_KEY(CDevice_VertexInputHandle),XDK_KEY(CDevice_VertexInputCount),
+                XDK_KEY(CDevice_VertexInputs),XDK_KEY(CDevice_Time),XDK_DATA(D3D_ResourceDestroy));
+    RequireNativeShaderSelection();
+    const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
+    auto release=[&]{
+        for(uint32_t i=0;i<Dev(XDK_CDevice_VertexInputCount);++i)
+            ReleaseDirectInput(ctx,Dev(XDK_CDevice_VertexInputs+i*sizeof(xdk::DirectStreamInput5849)));
+    };
+    if(!handle){
+        W32(kDirtyFlags,(R32(kDirtyFlags)&~xdk::kDirectInputsDirty5849)|0x70);
+        release();SetDev(XDK_CDevice_VertexInputCount,0);EndDirectInputs();return 0;
+    }
+    if(count>xdk::kDirectInputStreams5849)throw std::out_of_range("Direct vertex inputs exceed the device's 16 streams");
+    auto declaration=ResolveNativeVertexDeclaration(handle);
+    std::array<xdk::DirectStreamInput5849,xdk::kDirectInputStreams5849> streams{};
+    {
+        mem::BackingLease lease;
+        if(count&&!lease.Contains(inputs,count*sizeof(xdk::DirectStreamInput5849)))throw std::invalid_argument("Unmapped direct vertex inputs");
+        std::memcpy(streams.data(),HostPtr(inputs),count*sizeof(xdk::DirectStreamInput5849));
+    }
+    for(uint32_t i=0;i<count;++i)if(!streams[i].buffer)throw std::invalid_argument("Direct vertex input without a buffer");
+    for(const auto& row:declaration->inputs)
+        if(row.stream>=0&&uint32_t(row.stream)>=count)throw std::invalid_argument("Direct vertex input row reads a stream that was not given");
+    for(uint32_t i=0;i<count;++i)W32(streams[i].buffer,R32(streams[i].buffer)+0x80000);
+    release();
+    W32(kDirtyFlags,(R32(kDirtyFlags)&~0x70u)|xdk::kDirectInputsDirty5849);
+    SetDev(XDK_CDevice_VertexInputHandle,handle);SetDev(XDK_CDevice_VertexInputCount,count);
+    std::memcpy(HostPtr(kDevice+XDK_CDevice_VertexInputs),streams.data(),count*sizeof(xdk::DirectStreamInput5849));
+    if(!g_direct_inputs.active){g_direct_inputs.regular=g_state.streams;g_direct_inputs.active=true;}
+    g_direct_inputs.declaration=std::move(declaration);
+    for(uint32_t i=0;i<16;++i)Set(g_state.streams[i],i<count?DirectStream(streams[i]):gpu::State::Stream{});
+    Set(g_state.base_vertex,0u);g_inline_vertex_inputs.Reset();
+    return 0;
+}
+HLE_STDCALL(D3DDevice_SetVertexShaderInput, 3) {
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    return SetNativeVertexInput(ctx,a[0],a[1],a[2]);
+}
+#if HAS_D3DDevice_SetVertexShaderInputDirect && HAS_D3D_DirectVertexShader && HAS_D3DDevice_SelectVertexShaderDirect
+// D3DDevice_SetVertexShaderInputDirect(rows, count, inputs): the rows go into the direct record, then
+// SetVertexShaderInput with its handle.
+HLE_STDCALL(D3DDevice_SetVertexShaderInputDirect, 3) {
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    if(!a[0])return SetNativeVertexInput(ctx,0,a[1],a[2]);
+    const uint32_t record=DirectVertexRecord();
+    CopyDirectRows(record,a[0]);
+    return SetNativeVertexInput(ctx,record|1u,a[1],a[2]);
+}
+#endif
+#endif
+// A draw with direct inputs in force: the hardware takes the attribute formats from the handle SetVertexShaderInput
+// was given and the program from the selected shader. When their rows differ, the draw uses the selected program
+// with those rows' layout (Call of Duty 3 sets inputs with one record and draws with programs selected after it).
+void RequireDirectInputDeclaration(){
+    if(!g_direct_inputs.active)return;
+    const auto& selected=g_state.vs;const auto& rows=g_direct_inputs.declaration;
+    if(!selected||!rows)throw std::logic_error("Direct vertex inputs without a declaration");
+    if(selected.get()==rows.get()||selected==g_direct_inputs.combined)return;
+    bool same=true;
+    for(unsigned reg=0;reg<16&&same;++reg){
+        const auto&x=selected->inputs[reg],&y=rows->inputs[reg];
+        same=x.stream==y.stream&&(x.stream<0||(x.offset==y.offset&&x.type==y.type));
+    }
+    if(same)return;
+    if(!rows->native_layout)throw std::invalid_argument("Direct vertex inputs have no native layout");
+    // Titles switch programs at every draw: keep the pairs (bounded), checked against reused addresses.
+    struct Pair{std::weak_ptr<gpu::VertexShader> selected,rows;std::shared_ptr<gpu::VertexShader> combined;};
+    static std::vector<Pair> pairs;
+    std::shared_ptr<gpu::VertexShader> combined;
+    for(const auto& pair:pairs)
+        if(pair.selected.lock()==selected&&pair.rows.lock()==rows){combined=pair.combined;break;}
+    if(!combined){
+        combined=std::make_shared<gpu::VertexShader>(*selected);
+        combined->native_layout=rows->native_layout;
+        combined->inputs=rows->inputs;
+        combined->stream_stride=rows->stream_stride;
+        if(pairs.size()>=64)pairs.erase(pairs.begin());
+        pairs.push_back({selected,rows,combined});
+    }
+    g_direct_inputs.selected=selected;
+    g_direct_inputs.combined=combined;
+    Set(g_state.vs,std::move(combined));
+}
 // Automatically recognized XDK library producer. All callers use native
 // constants/semantic storage;no system-program GPU packets are generated.
 #if HAS_D3D_FvfSystemProgram
 HLE_FASTCALL(D3D_FvfSystemProgram, 0) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);RequireNativeShaderSelection();
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);RequireNativeShaderSelection();
     if(a[0]!=kDevice)throw std::invalid_argument("Native fixed producer received an unknown device");
     const auto shader=Dev(XDK_CDevice_VertexShader);
     if(!shader)throw std::invalid_argument("Native fixed producer has no shader record");
@@ -2690,13 +3346,19 @@ HLE_FASTCALL(D3D_FvfSystemProgram, 0) {
 
 #if HAS_TEMP_D3DDeferredFogState
 HLE_STDCALL(TEMP_D3DDeferredFogState,1){
-    std::lock_guard<std::recursive_mutex>lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex>lock(g_lock);
     if(a[0]!=kDevice)throw std::invalid_argument("Native fog received an unknown device");
     Walk(Dev(kDevPush));PublishNativeDeferredFog(ctx);return Dev(kDevPush);
 }
 #endif
+#if TEMP_LATER_SOURCE_DEVICE
+X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetShaderConstantMode));
+#endif
 HLE_STDCALL(D3DDevice_SetShaderConstantMode, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+#if TEMP_LATER_SOURCE_DEVICE
+    return InvokeDeviceCpu3925(ctx,GUEST_ORIG(D3DDevice_SetShaderConstantMode),SOURCE_STACK_ARGS(D3DDevice_SetShaderConstantMode,1),[&]{CaptureDeviceCpu3925();});
+#endif
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     XDK_REQUIRE("native constant mode",XDK_KEY(VertexShader_RecordVersion),XDK_KEY(CDevice_Size),XDK_KEY(CDevice_Flags),XDK_DATA(D3D_DirtyFlags));
     if(XDK_VertexShader_RecordVersion!=5849)throw std::invalid_argument("Unsupported native constant-mode layout");
     // The recognized library routine supplies its relocated field/table metadata.
@@ -2742,7 +3404,7 @@ xdk::PixelShaderRelease5849 NativePixelShaderRelease(){
     return allocator;
 }
 HLE_STDCALL(D3DDevice_CreatePixelShader, 2) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     RequireNativePixelShaderLayout();
     auto ps = std::make_shared<gpu::PixelShader>();
     std::memcpy(ps->def, HostPtr(a[0]), sizeof(ps->def));
@@ -2758,7 +3420,7 @@ HLE_STDCALL(D3DDevice_CreatePixelShader, 2) {
 }
 
 HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     RequireNativePixelShaderLayout();
     auto it=g_ps.find(a[0]);const bool native=it!=g_ps.end();
     const uint32_t references=R32(a[0])-1;
@@ -2779,7 +3441,7 @@ HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
 }
 
 HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     RequireNativePixelShaderLayout();
     // Pending draws retain the pixel program and constants from their call.
     const uint32_t pending=Dev(kDevPush);if(pending!=g_walk)Walk(pending);
@@ -2808,7 +3470,10 @@ HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     if(shadow.definition_written){SetDev(slot+4,shadow.final_inputs);SetDev(slot+8,shadow.constant_flags);SetDev(slot+12,shadow.texture_modes);}
     g_inline_pixel_program.Reset();
     Set(g_state.ps,selected);
-    if(!selected)return 0;
+    // The library's null selection calls SetRenderState_TextureFactor with the stored factor, which puts it back
+    // into all sixteen combiner colours: fixed-function draws after a pixel shader read TFACTOR, not that
+    // shader's constants.
+    if(!selected){SetComplex(gpu::kRsTextureFactor,R32(kRenderState+gpu::kRsTextureFactor*4));return 0;}
     const uint32_t* d = selected->def;
     const bool cpu_shadow=!(Dev(XDK_CDevice_Flags)&0x10);
     if(cpu_shadow)std::memcpy(HostPtr(kRenderState),d,57*4);
@@ -2863,10 +3528,13 @@ uint32_t NativePixelConstantCacheOffset(){
     return offset;
 }
 HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     const uint32_t first=a[0],src=a[1],count=a[2];
     if(!count)return 0;
-    if(first>=8||count>8-first)throw std::invalid_argument("Invalid native pixel constant range");
+    // The library takes registers 0 to 15: it matches each against the shader's 4-bit mappings and caches
+    // it. Mappings are 0 to 7 or 0xF (keep the literal), so 8 to 14 only reach the cache (Midnight Club 3
+    // sets nine from 0). Register 15 would replace literals, which this does not do: it stops here.
+    if(first>=15||count>15-first)throw std::invalid_argument("Invalid native pixel constant range");
     RequireNativePixelShaderLayout();
     if(!g_state.ps||!g_state.ps->native_combiner)throw std::invalid_argument("Native pixel constants require a selected native pixel program");
     // Immutable recognized library metadata is checked once, without retained source pointers.
@@ -2899,7 +3567,8 @@ HLE_STDCALL(D3DDevice_SetPixelShaderConstant, 3) {
 // acknowledgement. Async scheduling and arbitrary CPU-image readers need more work.
 #if HAS_D3DDevice_InsertCallback
 HLE_STDCALL(D3DDevice_InsertCallback, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    RequireNoNativePushRecording("InsertCallback");
     if (callback_service::Enabled()) {
         if(native_callback::Enabled())throw std::runtime_error("Native semaphore callbacks require synchronous completion mode");
         if (a[0]>1 || !a[1] || !g_backend || !g_backend->AsyncCompletionMarkers() || !g_backend->SupportsCompletionBoundaries())
@@ -2941,20 +3610,22 @@ HLE_STDCALL(D3DDevice_InsertCallback, 3) {
 // drawing
 
 HLE_STDCALL(D3DDevice_DrawVertices, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));CommitRequestedFog(ctx);  // constants/attributes pushed inline since the last drain apply to this draw
-    SyncDeferred();
+    SyncDeferred();RequireDirectInputDeclaration();
+    if (g_push_recording) { g_push_recording->Draw(a[0], a[1], a[2], nullptr); return 0; }
     if (g_backend) {if(a[2])g_indexed_carryover.Invalidate();g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);}
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));CommitRequestedFog(ctx);  // constants/attributes pushed inline since the last drain apply to this draw
-    SyncDeferred();
+    SyncDeferred();RequireDirectInputDeclaration();
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+    if (g_push_recording) { g_push_recording->Draw(a[0], 0, a[1], indices); return 0; }
     if (g_backend) {if(a[1])g_indexed_carryover.Invalidate();g_backend->Draw(g_state, a[0], 0, a[1], indices);}
     return 0;
 }
@@ -2988,13 +3659,7 @@ uint32_t UpVertices(const void* src, uint32_t bytes) {
 }
 
 bool TryNativeDrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride) {
-    static const bool enabled = [] {
-        const char* value = std::getenv("TEMP_RECOMP_NATIVE_USER_VERTICES");
-        // Supported backends consume host vertices directly by default. Explicit0
-        // keeps the guest-ring reference; unknown explicit values stay conservative.
-        return !value || std::strcmp(value, "1") == 0;
-    }();
-    if (!enabled || !g_backend->SupportsHostVertices()) return false;
+    if (!g_backend->SupportsHostVertices()) return false;
     uint64_t bytes = uint64_t(count) * stride;
     if (!vertices || bytes > UINT32_MAX) throw std::invalid_argument("Invalid native UP vertex span");
     if(count)g_indexed_carryover.Invalidate();
@@ -3014,16 +3679,21 @@ bool TryNativeDrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32
     return true;
 }
 
-void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, bool drain_pending = true) {
-    if (!g_backend || !count || !stride) return;
-    if (drain_pending) Walk(Dev(kDevPush));  // EndPrimitive already owns the ordered drain
-    SyncDeferred();
+void DrawPreparedUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride) {
+    if (g_push_recording) { g_push_recording->UserVertices(prim, count, vertices, stride); return; }
     if (TryNativeDrawUp(prim, count, vertices, stride)) return;
     auto stream = g_state.streams[0];
     Set(g_state.streams[0], {UpVertices(vertices, count * stride), stride});
     g_indexed_carryover.Invalidate();
     g_backend->Draw(g_state, prim, 0, count, nullptr);
     Set(g_state.streams[0], stream);
+}
+
+void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride, bool drain_pending = true) {
+    if (!g_backend || !count || !stride) return;
+    if (drain_pending) Walk(Dev(kDevPush));
+    SyncDeferred();
+    DrawPreparedUp(prim, count, vertices, stride);
 }
 
 // bytes per vertex of the bound format: stream 0 of the FVF or of the shader's declaration
@@ -3082,11 +3752,14 @@ void EndPrimitive() {
     auto& packed=g_im_packed;
     const auto captured=g_im_capture;g_im_capture.Reset();
     if(g_dynamic_rows_active)g_dynamic_rows.Finish(uint16_t(g_im_mask),g_im_vertices);
-    uint32_t prim = g_im_prim, count = ImmediateRowsCount(captured), handle = g_state.vs_handle;
+    const uint32_t prim = g_im_prim, count = ImmediateRowsCount(captured);
     g_im_prim = 0;
     if (!prim || !count) return;
     g_indexed_carryover.Invalidate();
-    PublishInlineVertexPrograms();
+    // The older CPU snapshot refreshes the title's array declaration. Do it
+    // before binding the float register rows assembled by the immediate draw.
+    SyncDeferred();
+    const auto handle = g_state.vs_handle;
     const bool pretransformed = !(handle & 1) && (handle & 0xE) == 4;
     auto bound = g_state.vs;
     // Fixed screen-space selection may also own a native system program.
@@ -3101,62 +3774,44 @@ void EndPrimitive() {
             shader->native_program = from->native_program;
             shader->program_type = from->program_type;
         }
-        if (native_layout) {
-            auto layout = captured.Active()?captured.Layout(uint16_t(g_im_mask)):temp_recomp::PackedFloat4VertexLayout(uint16_t(g_im_mask));
-            layout.pretransformed = pretransformed;
-            shader->native_layout = gpu::CreateVertexLayout(layout);
-        } else {
-            for (uint32_t slot = 0; slot < 16; ++slot)
-                if (g_im_mask >> slot & 1) {
-                    shader->inputs[slot] = {0, shader->stream_stride[0], 0x42};
-                    shader->stream_stride[0] += 16;
-                }
-        }
-        if (diag::Perf()) temp_recomp::RecordSourceGraphics(native_layout ?
-            temp_recomp::SourceGraphicsMetric::ImmediateNativeLayouts : temp_recomp::SourceGraphicsMetric::ImmediateSourceLayouts);
+        static const bool reuse_layout = [] {
+            const char* value = std::getenv("TEMP_RECOMP_IMMEDIATE_LAYOUT_REUSE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        auto [layout, created] = g_immediate_shader_views.NativeLayout(uint16_t(g_im_mask), captured,
+                                                                     pretransformed, reuse_layout);
+        shader->native_layout = std::move(layout);
+        if (created && diag::Perf())
+            temp_recomp::RecordSourceGraphics(temp_recomp::SourceGraphicsMetric::ImmediateNativeLayouts);
         return shader;
     },[&]{return !from||!from->handle||g_vs.contains(from->handle);});
+    struct RestoreBinding {
+        std::shared_ptr<gpu::VertexShader> layout;
+        uint32_t handle;
+        ~RestoreBinding() { Set(g_state.vs, layout); Set(g_state.vs_handle, handle); }
+    } restore{bound, handle};
+    Set(g_state.vs, view);
+    Set(g_state.vs_handle, handle | 1);
     if(g_dynamic_rows_active){
         ObserveImmediateRows();
-        Set(g_state.vs,view);Set(g_state.vs_handle,handle|1);
-        DrawUp(prim,count,g_im_vertices.data(),g_dynamic_rows.Words()*4,false);
-        Set(g_state.vs,bound);Set(g_state.vs_handle,handle);return;
-    }
-    if(captured.Active()){
-        Set(g_state.vs,view);Set(g_state.vs_handle,handle|1);
-        DrawUp(prim,count,g_im_vertices.data(),captured.RowWords()*4,false);
-        Set(g_state.vs,bound);Set(g_state.vs_handle,handle);
+        DrawPreparedUp(prim,count,g_im_vertices.data(),g_dynamic_rows.Words()*4);
         return;
     }
-    static const bool native_pack = [] {
-        const char* value = std::getenv("TEMP_RECOMP_NATIVE_VERTEX_PACK");
-        return !value || std::strcmp(value, "1") == 0;
-    }();
-    if(native_pack&&native_layout&&g_im_mask&&!g_inline_textures.HasOverrides()) {
+    if(captured.Active()){
+        DrawPreparedUp(prim,count,g_im_vertices.data(),captured.RowWords()*4);
+        return;
+    }
+    if(native_layout&&g_im_mask&&!g_inline_textures.HasOverrides()&&!g_push_recording) {
         static const bool capture=[] {const char* v=std::getenv("TEMP_RECOMP_NATIVE_REGISTER_CAPTURE");return v&&std::strcmp(v,"1")==0;}();
         if(capture) {
-            Set(g_state.vs,view);Set(g_state.vs_handle,handle|1);
-            SyncDeferred();
             const bool captured=g_backend->TryDrawHostRegisters(g_state,prim,count,uint16_t(g_im_mask),g_im_vertices);
-            Set(g_state.vs,bound);Set(g_state.vs_handle,handle);
             if(captured){LOG_FIRST(1,"native register capture: direct packed queue storage");return;}
         }
     }
-    if (native_pack) {
-        temp_recomp::PackFloat4Registers(g_im_vertices, count, uint16_t(g_im_mask), packed);
-    } else {
-        packed.clear();
-        for (uint32_t v = 0; v < count; v++)
-            for (uint32_t s = 0; s < 16; s++)
-                if (g_im_mask >> s & 1) packed.insert(packed.end(), &g_im_vertices[v * 64 + s * 4], &g_im_vertices[v * 64 + s * 4] + 4);
-    }
+    temp_recomp::PackFloat4Registers(g_im_vertices, count, uint16_t(g_im_mask), packed);
     ObserveImmediateRows();
-    Set(g_state.vs, view);
-    Set(g_state.vs_handle, handle | 1);
     const uint32_t stride = view->native_layout ? view->native_layout->Description().stream_stride[0] : view->stream_stride[0];
-    DrawUp(prim, count, packed.data(), stride, false);
-    Set(g_state.vs, bound);
-    Set(g_state.vs_handle, handle);
+    DrawPreparedUp(prim, count, packed.data(), stride);
 }
 
 void TraceInlineBatch(uint32_t count){
@@ -3258,10 +3913,13 @@ bool TryApplyInlineSurfacePair(uint32_t head, uint32_t payload, bool local_primi
 // Recognize complete standard XDK READ/WRITE interrupt records, including
 // inlined library producers. Targets come from the compiled dispatch table.
 void SubmitInlineClear(uint32_t flags){
+    RequireNoNativePushRecording("An inline clear");
     const bool ordered=PrepareNativeSurfaceBoundary("clear");
     if(g_im_prim)throw std::invalid_argument("Clear during an active primitive");
-    const auto request=g_inline_clear.Plan(g_state,g_compat_simple,flags);
+    auto request=g_inline_clear.Plan(g_state,g_compat_simple,flags);
     if(!request.flags)return;
+    if(const auto samples=xdk::SampleClearRects(g_state,1,reinterpret_cast<const uint8_t*>(request.rectangle.data()));!samples.empty())
+        request.rectangle=samples.front();
     if(!g_backend)throw std::logic_error("Inline clear has no native backend");
     if(!ordered){
         g_backend->Clear(g_state,1,reinterpret_cast<const uint8_t*>(request.rectangle.data()),
@@ -3336,7 +3994,7 @@ uint32_t TryInlineSourceFence(uint32_t at, uint32_t end) {
         static uint32_t ReportAddress() { return g_source_report; }
         static auto Layout() {
             return xdk::SourceFenceLayout(XDK_VertexShader_RecordVersion, XDK_CDevice_Size,
-                                          XDK_CDevice_Time, kDevPush, kDevThreshold);
+                                          XDK_CDevice_Time, kDevPush, kDevThreshold, XDK_CDevice_FenceReport);
         }
         static bool PrimitiveActive() { return g_im_prim || !g_inline_batch.Empty(); }
         static const auto& Backend() { return g_backend; }
@@ -3372,7 +4030,10 @@ uint32_t TryInlineSourceFence(uint32_t at, uint32_t end) {
             }
         }
     };
-    return temp_recomp::TrySubmitSourceFencePacket<XDK_VertexShader_RecordVersion, SourceFencePacketHost>(at, end);
+    // 3925, 4134 and 5455 write a 6-word envelope, 5849 an 8-word one.
+    constexpr unsigned words = XDK_SourceFence_PacketWords != xdk::kUnknown ? XDK_SourceFence_PacketWords
+        : XDK_VertexShader_RecordVersion == 3925 || XDK_VertexShader_RecordVersion == 4134 ? 6 : 8;
+    return temp_recomp::TrySubmitSourceFencePacket<words, SourceFencePacketHost>(at, end);
 }
 
 // Optional observation only: no query polls, publication, waits or state changes.
@@ -3577,6 +4238,7 @@ void EndInlineIndexed(
 #endif
 ){
     const auto indices=g_inline_indices.Indices();if(indices.empty())return;
+    RequireNoNativePushRecording("An inline indexed draw");
     const uint32_t vertex_base=g_inline_indices.VertexBase();
     if(!g_inline_batch.Empty()||!g_im_vertices.empty())throw std::invalid_argument("Mixed indexed/immediate primitive is unsupported");
     const uint32_t primitive=g_im_prim,count=uint32_t(indices.size());
@@ -3702,10 +4364,21 @@ void EndInlineIndexed(
         });
         const bool packed_rows=coalesced_plan&&std::any_of(coalesced_plan->spans.begin(),coalesced_plan->spans.end(),[](const auto&span){return (span.stride&3)!=0;});
         const auto&draw_plan=coalesced_plan?*coalesced_plan:plan;
-        static const bool direct_layout=[] {const char*v=std::getenv("TEMP_RECOMP_DIRECT_INDEXED_LAYOUT");
-            if(!v||!std::strcmp(v,"0"))return false;
-            if(!std::strcmp(v,"1"))return true;
-            throw std::invalid_argument("TEMP_RECOMP_DIRECT_INDEXED_LAYOUT must be 0 or 1");}();
+        static const std::optional<bool> indexed_layout_override = []() -> std::optional<bool> {
+            const char* value = std::getenv("TEMP_RECOMP_DIRECT_INDEXED_LAYOUT");
+            if (!value) return std::nullopt;
+            if (!std::strcmp(value, "0")) return false;
+            if (!std::strcmp(value, "1")) return true;
+            throw std::invalid_argument("TEMP_RECOMP_DIRECT_INDEXED_LAYOUT must be 0 or 1");
+        }();
+        // The native renderer consumes the layout from the owned geometry.
+        // Keep the legacy state layout for consumers that need source metadata.
+        const bool direct_layout = indexed_layout_override ? *indexed_layout_override :
+            !g_backend->UsesSourceStateTables()
+#if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
+            && !temp_recomp::ObservingConsumerInput()
+#endif
+            ;
         const auto cached_alias = [](uint32_t address) {
             return temp_recomp::GuestPhysicalToVirtual(address,mem::kContiguousBase,mem::kPhysicalSize);
         };
@@ -3826,7 +4499,7 @@ void EndInlineIndexed(
 void TraceInlineIndexedInputs(uint32_t method,uint32_t count){
     if(!xdk::SourceCommandTraceEnabled())return;
     static unsigned traces=0;const auto sample=traces++;if(sample!=0&&sample!=1&&sample!=50&&sample!=500&&sample!=5000&&sample!=50000)return;
-#if XDK_VertexShader_RecordVersion == 3925
+#if TEMP_SOURCE_DEVICE
     const auto entry=g_inline_vertex_selection.Entry();
 #else
     const auto entry=Dev(XDK_CDevice_VertexProgramStart);
@@ -4037,7 +4710,9 @@ bool NativeVertexAttributePacket(uint32_t head,uint32_t source,uint32_t words) {
     const uint32_t method=head&0x1FFC;
     if((head&0x40000000)||!words)return false;
     auto emit=[](uint32_t slot) {
-        g_indexed_carryover.Invalidate(uint16_t(1u<<slot));
+        // A complete record sets the attribute's current value, which an array draw without that attribute reads
+        // (D3D's SetVertexShader writes a white diffuse and a black specular this way for an FVF without them).
+        g_indexed_carryover.Set(slot,{g_im_attr[slot*4],g_im_attr[slot*4+1],g_im_attr[slot*4+2],g_im_attr[slot*4+3]});
         if(g_im_prim) {
             g_im_mask|=1u<<slot;
             if(!slot)AppendImmediateVertex();
@@ -4212,6 +4887,7 @@ static std::vector<uint32_t> CaptureIndexedKickWords3925(uint32_t begin,uint32_t
 
 static bool ApplyIndexedKickScalar3925(uint32_t head,uint32_t value){
     const auto method=head&0x1ffcu;
+    if(g_source_lag&&!(head&0xe000))g_source_lag->Command(method);
     const auto route=xdk::RouteSourceState(xdk::SourceStateRoutes(),head,method);
     if(route==xdk::SourceStateRoute::Raster){
         g_inline_raster.Write(method,value);
@@ -4255,6 +4931,7 @@ struct SourceCommandHost {
     using BackingLease = mem::BackingLease;
     using ConstantSpan = NativeExternalConstantSpan;
     static constexpr bool kOlderPresentation = XDK_VertexShader_RecordVersion == 3925;
+    static constexpr bool kShortFence = TEMP_SOURCE_DEVICE;
     static constexpr uint32_t kKernelDataBytes = mem::kKernelDataSize;
     static constexpr uint32_t kPhysicalBytes = mem::kPhysicalSize;
 
@@ -4263,6 +4940,12 @@ struct SourceCommandHost {
     bool native_constants;
 
     static uint32_t ReadWord(uint32_t address) { return R32(address); }
+    static bool CanReadDirectHeader() {
+        // The command producer holds the graphics lock. The retained spans
+        // can still require validation after their GPU work completes.
+        return (!g_native_return_links || g_native_return_links->AllowsDirectSourceRead()) &&
+            !OwnedNativeReturnHasRetainedSpans();
+    }
     static void ReadReportData(uint32_t address, uint32_t bytes) { ReadNativeReportData(address, bytes); }
     static uint32_t ReadRoutingWord(uint32_t address) { return NativeReturnWord(address); }
     static void ReadReturnData(uint32_t address, uint32_t bytes) { ReadNativeReturnData(address, bytes); }
@@ -4428,6 +5111,12 @@ void ConsumeSourcePackets(uint32_t end,uint32_t stream_begin,uint32_t p,bool nat
         g_inline_textures, g_inline_vertex_inputs};
     auto execute_methods = [&](xdk::MethodPacket packet, uint32_t p, bool external) {
         const uint32_t head = packet.header, method = packet.Method(), n = packet.WordCount();
+        bool repeats_format=false;
+        if(!(head&0xe000)&&n&&method<=0x208&&packet.MethodAt(n-1)>=0x208){
+            const uint32_t at=(head&0x40000000u)?n-1:(0x208-method)/4,word=R32(p+at*4);
+            repeats_format=g_raw_color_format_known&&word==g_raw_color_format_word;
+            g_raw_color_format_word=word;g_raw_color_format_known=true;
+        }
         // Unrelated method readers have no effects. Avoid their out-of-line
         // probes;matching methods still use the original complete validation.
         if((method==0x1ea4||(method>=0xb80&&method<0xc00))&&TryInlineConstantPacket(head,p,n)){if(method!=0x1ea4){traffic.ConstantPacket(n);TEMP_XBE_CONSTANT_CONSUME(p-4,head,n,external?1u:0u);}return;}
@@ -4448,16 +5137,14 @@ void ConsumeSourcePackets(uint32_t end,uint32_t stream_begin,uint32_t p,bool nat
         if(method==0x1818&&(head&0x40000000||n==1)){
             AppendInlineArray(p,n);traffic.Add(Metric::AttributeWords,n);return;
         }
-        static const bool native_packets=[] {
-            const char* value=std::getenv("TEMP_RECOMP_NATIVE_ATTRIBUTE_PACKETS");
-            return !value || !*value || std::strcmp(value,"1")==0;
-        }();
-        if(native_packets && NativeVertexAttributePacket<Observe>(head,p,n)) {
+        if(NativeVertexAttributePacket<Observe>(head,p,n)) {
             traffic.Add(Metric::AttributeWords,n);
             return;
         }
 #if XDK_VertexShader_RecordVersion == 3925
         if(TryCpuTargetBinding3925(head,p,n,g_im_prim!=0||!g_inline_batch.Empty())){return;}
+#elif TEMP_LATER_SOURCE_DEVICE
+        if(TryCpuTargetBinding4134(head,p,n,g_im_prim!=0||!g_inline_batch.Empty())){return;}
 #endif
         if (TryApplyInlineSurfacePair(head, p, false)) {return;}
         // Only complete incrementing raw array-state ranges can bypass the
@@ -4485,14 +5172,22 @@ void ConsumeSourcePackets(uint32_t end,uint32_t stream_begin,uint32_t p,bool nat
                 else if(m==0x300)g_buffer_copy_format=v;
                 else if(m==0x304)g_buffer_copy_pitch=v;
             }
+#if TEMP_SOURCE_DEVICE
+            if(!(head&0xe000)&&xdk::InlineTextureCoordinateState::Method(m))
+                g_inline_texcoords.Write(m,v);
+            if(!(head&0xe000)&&xdk::InlineLightingState::Method(m))g_inline_lighting.Write(m,v);
+            if(!(head&0xe000)&&(m==0xa20||m==0xa24))AliasViewportOffset3925(m,v);
+#endif
+            if(g_source_lag&&!(head&0xe000))g_source_lag->Command(m);
             if(m==0x0194)g_raw_color_dma_changed=true;
             if(!(head&0xe000)&&m>=0x0200&&m<=0x020c){
-                if(m>=0x208)g_raw_color_layout_changed=true;
+                if(m==0x20c||(m==0x208&&!repeats_format))g_raw_color_layout_changed=true;
+                if(m==0x208)xdk::PublishSurfaceSamples(g_state_data,xdk::SurfaceSampleScale(v));
                 static const bool trace_layout=[] {const char*v=std::getenv("TEMP_RECOMP_TRACE_COMMANDS");return v&&std::strcmp(v,"1")==0;}();
                 static unsigned layout_traces=0;
                 if(trace_layout&&layout_traces++<32)LOGR("inline surface layout: method %04X value %08X",m,v);
             }
-            if (state_effects.Write<XDK_VertexShader_RecordVersion == 3925>(
+            if (state_effects.Write<TEMP_SOURCE_DEVICE>(
                     head, m, v, g_im_prim != 0, SubmitInlineClear, xdk::SourceCommandTraceEnabled))
                 continue;
             if(m==0x0210){
@@ -4583,10 +5278,19 @@ void WalkPackets(uint32_t end) {
     const uint32_t stream_begin=g_walk;
     const bool native_constants=g_native_constant_buffers_enabled.load(std::memory_order_acquire);
     const uint32_t first=g_walk;
-    if(first+4<=end)
+    if(first+4<=end){
+        struct Walking{bool previous=g_source_walking;Walking(){g_source_walking=true;}~Walking(){g_source_walking=previous;}}walking;
         ConsumeSourcePackets(end,stream_begin,first,native_constants,state_routes,native_returns,traffic);
-    else
+    }else
         native_returns.Finish();
+    if(g_source_lag){
+#if TEMP_RECOMP_OBSERVED_FENCE_3925
+        // The tables the walker-submitted draws read, as SyncDeferred sees them.
+        temp_recomp::IndexedSourceCallScope::MaterializeForAccess(kRenderState+82*4,62*4);
+        temp_recomp::IndexedSourceCallScope::MaterializeForAccess(kTextureState,4*kStageStates*4);
+#endif
+        g_source_lag->WalkEnd(SourceLagWord);
+    }
     const uint32_t submitted_end=end;
     xdk::TraceSourceCommand("walk-end",g_walk,submitted_end,0,Dev(XDK_CDevice_Time));
     g_walk = submitted_end;
@@ -4648,7 +5352,7 @@ NativePresentationSetup::NativePresentationSetup(uint32_t device,uint32_t cursor
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));CommitRequestedFog(ctx);
     DrawUp(a[0], a[1], HostPtr(a[2]), a[3],false);
@@ -4658,7 +5362,7 @@ HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {
 // BeginPush(dwords) hands out room for raw hardware commands, EndPush(end) runs what the title wrote there:
 // a primitive between two begin/end writes with its vertices inline, any other method as a simple state.
 HLE_STDCALL(D3DDevice_BeginPush, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     g_push_begin = ScratchPush(a[0] * 4);
     return g_push_begin;
 }
@@ -4671,7 +5375,7 @@ HLE_STDCALL(D3DDevice_BeginPush, 1) {
 template<uint32_t KnownFirst=0,uint32_t KnownWords=0,uint32_t KnownDelta=0,bool WordsOnly=false>
 bool TryNativeInlineConstantWriter(X86Context& ctx,uint32_t refill_return_pc=0,uint32_t large_return_pc=0,const temp_recomp::InlineConstantStackSource* stack_source=nullptr) {
     if(!g_backend || gpu::g_extension || g_push_begin) return false;
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     temp_recomp::QueueCaptureScope queue_capture(temp_recomp::QueueCaptureReason::UniformNative,ctx.eax);
     const uint32_t stack=ctx.esp;
     if(stack<0x1000c || uint64_t(stack)+12>UINT32_MAX) return false;
@@ -4812,7 +5516,7 @@ template<size_t Index>static void PublishDirect24StackUniform(X86Context&ctx,uin
     constexpr auto site=image_native_stack_uniform_sites[Index];static_assert(site.words==24);
     if(!TryNativeInlineConstantWriter<site.first,site.words,site.source_delta>(ctx,
         IMAGE_NATIVE_STACK_UNIFORM_WRITER+temp_recomp::InlineConstantWriter::make_space_return_offset)) {
-        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         LOGR("native direct24 rejected: first %u words %u source %08X expected %08X stack %08X df %u push %08X walk %08X threshold %08X scratch %08X size %08X",
             R32(ctx.esp+4)+96u,ctx.eax,R32(ctx.esp+8),ctx.esp+site.source_delta,ctx.esp,unsigned(ctx.df),
             Dev(kDevPush),g_walk,Dev(kDevThreshold),g_scratch_push,g_scratch_size);
@@ -5026,7 +5730,7 @@ void NativePreparationHost::Constants(uint32_t first,uint32_t words,uint32_t sou
 }
 void NativePreparationScope::Begin(const X86Context&ctx,uint8_t*base,const temp_recomp::NativePreparationRegion&r){
     PreparationFpGuard preserve;
-    std::unique_lock<std::recursive_mutex> owner(Lock());
+    std::unique_lock<temp_recomp::GuestRecursiveMutex> owner(Lock());
     if(!NativePreparationsEnabled())return; // Recheck selection after graphics ownership.
     if(current_||NativePrimitiveScope::Current()||NativeGatherPrimitiveScope::Current()||!r.valid_helpers||!r.valid_helpers())throw std::runtime_error("Native preparation nested scope or overridden helper;original graphics writer disabled");
     CheckNativePreparationConfiguration();state_.emplace(ctx,base,r,std::move(owner));
@@ -5503,10 +6207,10 @@ bool TryNativeVertexAttributeWriter(X86Context& ctx,temp_recomp::VertexAttribute
     X86_EXTERN_FUNC(GUEST_ORIG(name)); \
     X86_FUNC(GUEST(name)) { \
         const auto policy=temp_recomp::RuntimeVertexAttributePolicy(); \
-        if(policy==temp_recomp::VertexAttributePolicy::Reference){temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);GUEST_ORIG(name)(ctx,base);return;} \
+        if(policy==temp_recomp::VertexAttributePolicy::Reference){temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);GUEST_ORIG(name)(ctx,base);return;} \
         if(TryNativeVertexAttributeWriterKind<temp_recomp::kVertexAttributeWriterShapes[index].kind>(ctx, \
             SYM(name)+temp_recomp::kVertexAttributeWriterShapes[index].refill_operand+4))return; \
-        temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock); \
+        temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock); \
         throw std::runtime_error("Native-only vertex attribute update is unsupported; packet writer disabled"); \
     }
 #if HAS_TEMP_InlineVertexAttribute2f
@@ -5548,17 +6252,17 @@ HLE_ABI_(hle_abi_Lock2DSurface,hle_args_Lock2DSurface,"Lock2DSurface",::hle::Map
     !hle_abi_Lock2DSurface::map.mapped || hle_abi_Lock2DSurface::map.n==6);
 X86_EXTERN_FUNC(GUEST_ORIG(Lock2DSurface));
 X86_FUNC(GUEST(Lock2DSurface)) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
     if(temp_recomp::RuntimeSurfaceLockPolicy()==temp_recomp::SurfaceLockPolicy::Reference) {
         hle_args_Lock2DSurface a{ctx};const uint32_t res=a[0];
         if(res&&g_backend){
-            std::lock_guard<std::recursive_mutex> lock(g_lock);Walk(Dev(kDevPush));
+            std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);Walk(Dev(kDevPush));
             if(a[5]&0x20)g_backend->SyncLate(mem::VirtualFromPhysical(R32(res+4)),SurfaceBytes(res));
         }
         GUEST_ORIG(Lock2DSurface)(ctx,base);return;
     }
     TEMP_XBE_HLE_ZONE("Native surface lock");
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     NativeSurfaceLockServices io;
     if(!IMAGE_NATIVE_SURFACE_LOCK || !g_backend || gpu::g_extension ||
        !xdk::ExecuteNativeSurfaceLock(ctx,SYM(Lock2DSurface),IMAGE_NATIVE_SURFACE_FORMAT_TABLE,io)) {
@@ -5593,7 +6297,7 @@ bool TryNativeResourceDataAccess(X86Context&ctx,uint32_t entry,uint32_t wait_ent
     if(!g_backend)return reject("native backend unavailable");
     if(gpu::g_extension)return reject("external graphics extension");
     if(g_push_begin)return reject("open push reservation");
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     // This automatically recognized shape reads offsets0,4 and44. A different
     // layout is not guessed or sent to the original packet writer in native mode.
     if(kDevPush!=0||kDevThreshold!=4||XDK_CDevice_Size<48)return reject("device layout");
@@ -5625,7 +6329,7 @@ bool TryNativeResourceDataAccess(X86Context&ctx,uint32_t entry,uint32_t wait_ent
 X86_EXTERN_FUNC(GUEST_ORIG(TEMP_ResourceDataAcquire));
 X86_FUNC(GUEST(TEMP_ResourceDataAcquire)) {
     // Resource access can block. End borrowed producer scopes before either path.
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
     const auto policy=temp_recomp::RuntimeResourceAccessPolicy();
     if(policy==temp_recomp::ResourceAccessPolicy::Reference){
         if(diag::Perf())temp_recomp::RecordSourceGraphics(temp_recomp::SourceGraphicsMetric::ResourceAccessFallbackCalls);
@@ -5639,7 +6343,7 @@ X86_FUNC(GUEST(TEMP_ResourceDataAcquire)) {
 #endif
 
 HLE_STDCALL(D3DDevice_EndPush, 1) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     if(diag::Perf())temp_recomp::RecordSourceGraphics(temp_recomp::SourceGraphicsMetric::EndPushCalls);
     HleScope hle;
     constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
@@ -5728,7 +6432,7 @@ struct NativeTileMemoryHost {
 }
 X86_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetTile));
 HLE_STDCALL(D3DDevice_SetTile, 2) {
-    if constexpr (XDK_Tile_RecordVersion == 3925) {
+    if constexpr (TEMP_SOURCE_DEVICE) {
         if constexpr (!HAS_D3DDevice_SetTile) {
             throw std::logic_error("Older tile CPU wrapper identity is unavailable;rescan this library");
         } else {
@@ -5741,16 +6445,16 @@ HLE_STDCALL(D3DDevice_SetTile, 2) {
         return result;
         }
     }
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     NativeTileMemoryHost host;
     xdk::SetTileMemory(NativeTileMemoryLayout(), kDevice, a[0], a[1], mem::kPhysicalSize, host);
     return 0;
 }
 #if HAS_TEMP_TileMemoryDisable
 HLE_STDCALL(TEMP_TileMemoryDisable, 3) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     (void)a[2]; // Source depth-compression tag; PC compression belongs to its driver.
     NativeTileMemoryHost host;
     xdk::DisableTileMemory(NativeTileMemoryLayout(), kDevice, a[0], a[1], host);
@@ -5759,8 +6463,8 @@ HLE_STDCALL(TEMP_TileMemoryDisable, 3) {
 #endif
 #if HAS_TEMP_TileMemoryEnable
 HLE_STDCALL(TEMP_TileMemoryEnable, 8) {
-    temp_recomp::ProducerBatchLease<std::recursive_mutex>::ReleaseForFallback(g_lock);
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>::ReleaseForFallback(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     NativeTileMemoryHost host;
     xdk::EnableTileMemory(NativeTileMemoryLayout(), kDevice, a[1], a[0], a[2], a[3], a[4], mem::kPhysicalSize, host);
     return 1;
@@ -5770,7 +6474,7 @@ HLE_STDCALL(TEMP_TileMemoryEnable, 8) {
 // the library's Begin pushes the start of the primitive, here it is opened
 HLE_STDCALL(D3DDevice_Begin, 1) {
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Flags));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));CommitRequestedFog(ctx);
     temp_recomp::QueueCaptureScope queue_capture(temp_recomp::QueueCaptureReason::ImmediateBegin,a[0]);
@@ -5784,7 +6488,7 @@ HLE_STDCALL(D3DDevice_Begin, 1) {
 // the library's End pushes the end of the primitive, here it is drawn
 HLE_STDCALL(D3DDevice_End, 0) {
     XDK_REQUIRE("d3d", XDK_KEY(CDevice_Flags));
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     HleScope hle;
     Walk(Dev(kDevPush));CommitRequestedFog(ctx);
     temp_recomp::QueueCaptureScope queue_capture(temp_recomp::QueueCaptureReason::ImmediateEnd,0);
@@ -5837,5 +6541,8 @@ static void RefreshNativeProjectionFixedProgram(uint16_t precision){RefreshNativ
 #endif
 
 #include "xdk/uniform_call_capture.inc"
+#include "xdk/push_buffer_plain.inc"
 
 #include "device_release_host.inc"
+#include "device_release_3925.inc"
+#include "device_teardown_5849.inc"

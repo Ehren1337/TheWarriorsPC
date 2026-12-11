@@ -10,6 +10,7 @@
 #include "xbox_retail_public_key.h"
 #include "kernel_object_services.h"
 #include "kernel_status.h"
+#include "shutdown_state.h"
 
 namespace kernel {
 

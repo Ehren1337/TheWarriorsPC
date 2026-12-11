@@ -30,13 +30,19 @@ SOFTWARE.
 namespace xdk {
 struct TileMemoryLayout5849 {uint32_t version,device_bytes,table,controller,count,stride;};
 inline void RequireTileMemoryLayout5849(const TileMemoryLayout5849&l){
- if(l.version!=5849||l.count!=8||l.stride!=24||l.table!=0x1ac0||l.controller!=0x1c28||
+ // 4928 keeps the 5849 tile records but 8 bytes less after the depth bounds (SetTile: 0x2260 and 0x23C0).
+ const bool v4928=l.device_bytes==0x2c30&&l.table==0x2260&&l.controller==0x23c0;
+ // 5344 has the 5455 records with 4 bytes less between them (SetTile: 0x1694 and 0x17F8).
+ const bool v5344=l.device_bytes==0x2070&&l.table==0x1694&&l.controller==0x17f8;
+ if(l.version!=5849||l.count!=8||l.stride!=24||(l.controller!=l.table+0x168&&!v4928&&!v5344)||
     uint64_t(l.table)+uint64_t(l.count)*l.stride>l.device_bytes||uint64_t(l.controller)+4>l.device_bytes)
   throw std::invalid_argument("Unsupported native tile-memory CPU layout");
 }
 inline void RequireTileMemoryLayout(const TileMemoryLayout5849&l){
  if(l.version==5849){RequireTileMemoryLayout5849(l);return;}
- if(l.version!=3925||l.device_bytes!=0x2b90||l.table!=0x21bc||l.controller!=0x2308||l.count!=8||l.stride!=24)
+ const bool v3925=l.version==3925&&l.device_bytes==0x2b90&&l.table==0x21bc&&l.controller==0x2308;
+ const bool v4134=l.version==4134&&l.device_bytes==0x2ae0&&l.table==0x211c&&l.controller==0x2268;
+ if((!v3925&&!v4134)||l.count!=8||l.stride!=24)
   throw std::invalid_argument("Unsupported native tile-memory CPU layout");
 }
 using TileRecord5849=std::array<uint32_t,6>;

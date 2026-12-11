@@ -1,4 +1,4 @@
-// Adapted from the boot loader in XboxXBERecomp (vendor/xbox-xbe-recomp/LICENSE).
+// Adapted from the boot loader in XboxXBERecomp (vendor/licenses/XboxXBERecomp/LICENSE).
 #pragma once
 
 #include <algorithm>

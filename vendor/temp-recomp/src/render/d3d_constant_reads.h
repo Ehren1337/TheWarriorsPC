@@ -10,12 +10,6 @@
 #include <wrl/client.h>
 
 namespace temp_recomp {
-// Missing option enables the verified native path. Explicit unknown values
-// conservatively select full uploads; env0 retains the reference path.
-inline bool UseCompactConstantUploads(const char* value) {
-    return !value || std::strcmp(value, "1") == 0;
-}
-
 struct ConstantReadPrefix {
     uint32_t bytes = 0;
     bool known = false;

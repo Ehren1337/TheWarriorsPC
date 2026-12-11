@@ -14,7 +14,7 @@ std::shared_future<void> NativeReleaseStopRefresh();
 auto NativeReleaseSealGpu() -> std::function<void()>;
 void DisposeNativeDevice(X86Context& ctx);
 
-static void FinishDeviceRetirement(std::unique_lock<std::recursive_mutex>& lock, X86Context& ctx) {
+static void FinishDeviceRetirement(std::unique_lock<temp_recomp::GuestRecursiveMutex>& lock, X86Context& ctx) {
     g_native_device_release.FinishRetirement(lock, kNativeReleaseLayout, kDevice, kDevicePtr,
         kernel::R32, kernel::W32, NativeReleaseStopRefresh, NativeReleaseSealGpu,
         [&] { DisposeNativeDevice(ctx); });
@@ -22,7 +22,7 @@ static void FinishDeviceRetirement(std::unique_lock<std::recursive_mutex>& lock,
 
 static void RetireDeviceFromCallback(X86Context& cleanup) {
     try {
-        std::unique_lock<std::recursive_mutex> lock(g_lock);
+        std::unique_lock<temp_recomp::GuestRecursiveMutex> lock(g_lock);
         FinishDeviceRetirement(lock, cleanup);
         return;
     } catch (const kernel::ShutdownCancellation&) {
@@ -38,7 +38,7 @@ static void RetireDeviceFromCallback(X86Context& cleanup) {
 }
 
 HLE_STDCALL(D3DDevice_Release, 0) {
-    std::unique_lock<std::recursive_mutex> lock(g_lock);
+    std::unique_lock<temp_recomp::GuestRecursiveMutex> lock(g_lock);
     const auto remaining = g_native_device_release.BeginRelease(
         lock, kNativeReleaseLayout, kDevice, kDevicePtr, kernel::R32, kernel::W32);
     if (remaining) return remaining;
@@ -54,8 +54,16 @@ HLE_STDCALL(D3DDevice_Release, 0) {
     }
     return 0;
 }
-#else
+#elif XDK_VertexShader_RecordVersion != 3925  // the older library's release is in device_release_3925.inc
 HLE_STDCALL(D3DDevice_Release, 0) {
+#if XDK_VertexShader_RecordVersion == 4134 && defined(XDK_CDevice_ReferenceCount)
+    std::lock_guard<temp_recomp::GuestRecursiveMutex> lock(g_lock);
+    const uint32_t references = Dev(XDK_CDevice_ReferenceCount);
+    if (references > 1) {
+        SetDev(XDK_CDevice_ReferenceCount, references - 1);
+        return references - 1;
+    }
+#endif
     throw std::runtime_error("D3DDevice::Release requires recognized Xbox device ownership bindings");
 }
 #endif

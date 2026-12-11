@@ -59,8 +59,11 @@ void ConsumeSourceCommandStream(Host& host, SourceCommandExtent extent, uint32_t
             helper_end = RoutedCommandEnvelopeEnd(
                 p, end, [&](uint32_t address, uint32_t bytes) { return lease.Contains(address, bytes); });
         }
-        host.ReadReportData(p, 4);
-        const uint32_t routing_word = host.ReadRoutingWord(p);
+        bool direct_header = false;
+        if constexpr (requires { host.CanReadDirectHeader(); })
+            direct_header = host.CanReadDirectHeader();
+        if (!direct_header) host.ReadReportData(p, 4);
+        const uint32_t routing_word = direct_header ? host.ReadWord(p) : host.ReadRoutingWord(p);
         if (routing_word != TEMP_UNIFORM_RECORD_KIND && CommandStreamCursor::Control(routing_word)) {
             // Routed reads can reach beyond the admitted root interval.
             host.PrepareRoute();
@@ -106,8 +109,9 @@ void ConsumeSourceCommandStream(Host& host, SourceCommandExtent extent, uint32_t
         }
         // Only a control-word read can consume the native return view. An
         // ordinary packet, callback, report, or opaque record needs real bytes.
-        host.ReadReturnData(p, 4);
-        const auto boundary = ClassifySourcePacketBoundary(host.ReadWord(p), Host::kOlderPresentation);
+        if (!direct_header) host.ReadReturnData(p, 4);
+        const auto boundary_head = direct_header ? routing_word : host.ReadWord(p);
+        const auto boundary = ClassifySourcePacketBoundary(boundary_head, Host::kOlderPresentation, Host::kShortFence);
         const bool visibility_end = boundary == SourcePacketBoundary::VisibilityEnd;
         if (visibility_end) host.TraceVisibilityBoundary(p, helper_end);
         const bool close_before_drain = visibility_end && host.CloseVisibilityBeforeDrain();

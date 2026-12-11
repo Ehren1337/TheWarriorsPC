@@ -1,11 +1,12 @@
 // Compiler-emitted regions contain only strictly recognized producer calls and
 // bounded preparation. No per-call ABI, admission or ordering checks are removed.
 #pragma once
+#include "../../../runtime/guest_cpu_gate.h"
 #include "producer_batch_lease.h"
 #include <optional>
 #include <cstdint>
 namespace d3d {
-std::recursive_mutex& Lock();
+temp_recomp::GuestRecursiveMutex& Lock();
 unsigned NativeAttributeBatchPolicy();
 bool NativeAttributeBatchesEnabled();
 void RecordNativeAttributeBatch(uint32_t site,uint32_t planned_calls);
@@ -15,6 +16,6 @@ public:
     NativeAttributeBatch(const NativeAttributeBatch&)=delete;
     NativeAttributeBatch& operator=(const NativeAttributeBatch&)=delete;
 private:
-    std::optional<temp_recomp::ProducerBatchLease<std::recursive_mutex>> lease_;
+    std::optional<temp_recomp::ProducerBatchLease<temp_recomp::GuestRecursiveMutex>> lease_;
 };
 } // namespace d3d

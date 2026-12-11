@@ -66,4 +66,13 @@ inline std::optional<uint32_t> ParseBenchmarkFrameCap(
 inline uint32_t EffectiveFrameCap(uint32_t setting, std::optional<uint32_t> benchmark) {
     return benchmark.value_or(setting);
 }
+// The settings file's cap, held to the rates the title keeps its speed at (GameInfo::frame_rates)
+inline uint32_t TitleFrameCap(uint32_t setting, std::span<const uint32_t> rates) {
+    uint32_t highest = 0;
+    for (const uint32_t rate : rates) {
+        if (!rate) return setting;
+        if (rate > highest) highest = rate;
+    }
+    return !highest || (setting && setting < highest) ? setting : highest;
+}
 } // namespace app

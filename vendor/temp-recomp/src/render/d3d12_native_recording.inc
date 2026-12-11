@@ -25,7 +25,6 @@ SOFTWARE.
 namespace {
 std::string NativeRecordingJsonString(const std::string&value){std::string out="\"";const char*hex="0123456789abcdef";for(unsigned char c:value){if(c=='"'||c=='\\'){out+='\\';out+=char(c);}else if(c<32){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}else out+=char(c);}return out+'"';}
 }
-#include "d3d12_native_descriptor_benchmark.inc"
 #include "d3d12_native_replay_benchmark.inc"
 void D3D12Backend::BeginNativeRecording(size_t limit){
     if(native_recording_||!SupportsTargetSnapshots()||sampler_source_||pipeline_source_||fragment_source_||fixed_vertex_source_||pixel_source_||cap_)throw std::logic_error("Native recording requires an idle direct-native state consumer");
@@ -58,7 +57,7 @@ NativeRecordingCheck D3D12Backend::VerifyNativeRecording(temp_recomp::NativeReco
     std::vector<Surface>bindings;
     auto clean=[&]{Flush();for(auto it=targets_.begin();it!=targets_.end();){if(it->second.data>=first&&uint64_t(it->second.data)-first<recording.Targets().size()){auto erase=it++;ReleaseTarget(erase);}else ++it;}
         for(const auto&image:recording.Images())for(auto it=textures_.begin();it!=textures_.end();){if(uint32_t(it->first)==image->View().identity){if(it->second.res)CurrentFrame().garbage.push_back(it->second.res);it=textures_.erase(it);}else ++it;}
-        for(size_t i=0;i<recording.Targets().size();++i)target_usage_.Forget(first+uint32_t(i));bound_rt_=bound_ds_=draw_rt_=draw_ds_=nullptr;InvalidateSrvTables();Flush();};
+        bound_rt_=bound_ds_=draw_rt_=draw_ds_=nullptr;InvalidateSrvTables();Flush();};
     // Replay through the ordinary full bank, even when original game draws
     // used packing. This checks different upload layouts on identical State.
     struct RestorePacking{bool&value;bool saved;~RestorePacking(){value=saved;}} restore_packing{full_vertex_constant_reference_,full_vertex_constant_reference_};

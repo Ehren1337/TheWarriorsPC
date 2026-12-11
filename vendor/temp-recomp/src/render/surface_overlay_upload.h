@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace temp_recomp {
 
 // Construct an opaque overlay for edited BGRA pixels directly in the GPU
 // upload rows. Write each destination byte once, with no reads from that
-// potentially write-combined memory. Pitch padding belongs to the caller.
+// potentially write-combined memory. The snapshot is separate CPU storage,
+// and pitch padding belongs to the caller.
 inline bool StageSurfaceOverlayRows(SurfaceMemoryView source, uint32_t width, uint32_t height,
                                     std::span<uint8_t> snapshot, SurfaceMemoryView upload) {
     const size_t row_bytes = size_t(width) * 4;
@@ -28,7 +32,22 @@ inline bool StageSurfaceOverlayRows(SurfaceMemoryView source, uint32_t width, ui
         }
         for (uint32_t x = 0; x < width;) {
             const uint32_t count = std::min(width - x, uint32_t(block.size()));
-            for (uint32_t i = 0; i < count; ++i) {
+            uint32_t i = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            const auto opaque = _mm_set1_epi32(static_cast<int32_t>(alpha));
+            for (; i + 4 <= count; i += 4) {
+                const size_t offset = size_t(x + i) * 4;
+                __m128i pixels, old;
+                std::memcpy(&pixels, current + offset, sizeof(pixels));
+                std::memcpy(&old, previous + offset, sizeof(old));
+                const auto unchanged = _mm_cmpeq_epi32(pixels, old);
+                if (_mm_movemask_epi8(unchanged) != 0xffff)
+                    std::memcpy(previous + offset, &pixels, sizeof(pixels));
+                const auto overlay = _mm_andnot_si128(unchanged, _mm_or_si128(pixels, opaque));
+                std::memcpy(block.data() + i, &overlay, sizeof(overlay));
+            }
+#endif
+            for (; i < count; ++i) {
                 const size_t offset = size_t(x + i) * 4;
                 uint32_t pixel, old;
                 std::memcpy(&pixel, current + offset, sizeof(pixel));

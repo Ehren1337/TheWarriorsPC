@@ -50,5 +50,4 @@ public:
     virtual bool CaptureRequired(const Surface&,Surface&)const {return false;}
 };
 // Experimental source conversion. Explicit native targets do not need this.
-inline bool UseNativeSurfaceTargets(const char*value){return !value || !std::strcmp(value,"1");}
 } // namespace gpu

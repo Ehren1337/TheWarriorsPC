@@ -1,8 +1,9 @@
 // Adapted from XboxXBERecomp runtime/app/game_files.cpp (MIT, Copyright (c) 2026 TGP482).
-// See vendor/xbox-xbe-recomp/LICENSE for the accompanying notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the accompanying notice.
 #pragma once
 
 #include "disc.h"
+#include "xbe_image_bytes.h"
 
 #include <optional>
 
@@ -17,7 +18,7 @@ struct GameSource {
     GameSourceMatch match = GameSourceMatch::Missing;
     std::filesystem::path directory;
     std::filesystem::path source;
-    std::vector<uint8_t> xbe;
+    XbeImageBytes xbe;
     std::unique_ptr<kernel::Disc> disc;
 };
 

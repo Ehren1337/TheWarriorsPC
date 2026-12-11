@@ -31,6 +31,7 @@ KERNEL_EXPORT(232, NtUserIoApcDispatcher, 3) {
     const uint32_t error=int32_t(status)<0?NtStatusToDosError(status):0;
     // Warning completions retain partial bytes; failures do not publish a count.
     const uint32_t bytes=(status>>30)==3?0:information;
+    if(error)LOGI("user I/O APC: status %08X error %u routine %08X",status,error,routine);
     const uint32_t publication=StreamCompletionKey(routine,iosb);
     CallGuest(ctx,routine,{error,bytes,iosb});
     NotifyStreamCompletion(publication); // Only after the real callback returned.

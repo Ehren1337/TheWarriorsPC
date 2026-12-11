@@ -1,4 +1,4 @@
-// Adapted from the project's XboxXBERecomp boot and thread adapters. See vendor/xbox-xbe-recomp/LICENSE.
+// Adapted from the project's XboxXBERecomp boot and thread adapters. See vendor/licenses/XboxXBERecomp/LICENSE.
 #pragma once
 
 #include <algorithm>

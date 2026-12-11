@@ -53,8 +53,8 @@ void DeliverFramebufferOffset(uint32_t physical, FramebufferMemoryBounds bounds,
         if (!backend || (delivery->source_presentation ? !backend->SupportsSourcePresentation()
                                                        : !backend->SupportsCompletionPresentation()))
             throw std::logic_error("Callback framebuffer presentation has the wrong backend owner");
-        if (host.HandingOver() || !host.NativePacingEnabled())
-            throw std::logic_error("Callback framebuffer presentation requires ordinary native display pacing");
+        if (!host.NativePacingEnabled())
+            throw std::logic_error("Callback framebuffer presentation requires native display pacing");
 
         // Keep the caller's captured buffer alive through completion delivery.
         // Capture releases the guest allocator lock before any display wait.
@@ -65,6 +65,9 @@ void DeliverFramebufferOffset(uint32_t physical, FramebufferMemoryBounds bounds,
         else
             backend->PresentFromCompletion(front, delivery->marker);
         host.MarkPresented();
+        // A title started from another image (a demo launcher, for one) opens its window after two frames,
+        // as the ordinary path below does. The frame shown here is already complete on the GPU.
+        if (host.HandingOver() && host.PresentCount() >= 2) host.FinishCompletedHandover();
         return;
     }
 

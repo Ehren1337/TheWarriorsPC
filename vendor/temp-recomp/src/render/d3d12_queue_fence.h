@@ -53,6 +53,12 @@ public:
     ID3D12Fence* operator->() const noexcept { return Get(); }
     uint64_t Submitted() const noexcept { return submitted_.load(std::memory_order_acquire); }
 
+    // Only the submission owner can reuse a snapshot taken by this fence.
+    // If it already covered every queued signal, polling cannot retire more work.
+    uint64_t RefreshCompletedValue(uint64_t observed) const noexcept {
+        return observed >= Submitted() ? observed : fence_->GetCompletedValue();
+    }
+
     // Empty submissions mark the tail of a queue with work from another caller.
     HRESULT Submit(ID3D12CommandQueue& queue, std::span<ID3D12CommandList* const> lists = {}) noexcept {
         const uint64_t previous = submitted_.load(std::memory_order_relaxed);

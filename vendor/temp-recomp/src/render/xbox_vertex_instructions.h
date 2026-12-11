@@ -73,26 +73,41 @@ public:
     size_t Size() const override{return instructions_.size();}
     VertexInstruction Read(size_t index) const override{return instructions_[index];}
 };
-// Inputs actually referenced by emitted semantic operations. This is not
-// liveness/dead-code elimination: even unused results retain their reads.
-// Unknown operations/invalid active input indices preserve the caller's mask.
+struct VertexOperandUsage {
+    bool a = false, b = false, c = false;
+};
+
+inline VertexOperandUsage UsedVertexOperands(const VertexInstruction& instruction) {
+    VertexOperandUsage used{.c = instruction.scalar != VertexScalarOp::None};
+    switch (instruction.vector) {
+    case VertexVectorOp::Move: case VertexVectorOp::AddressFloor:
+        used.a = true;
+        break;
+    case VertexVectorOp::Add:
+        used.a = used.c = true;
+        break;
+    case VertexVectorOp::MultiplyAdd:
+        used.a = used.b = used.c = true;
+        break;
+    case VertexVectorOp::Multiply: case VertexVectorOp::Dot3: case VertexVectorOp::DotHomogeneous:
+    case VertexVectorOp::Dot4: case VertexVectorOp::Distance: case VertexVectorOp::Minimum:
+    case VertexVectorOp::Maximum: case VertexVectorOp::Less: case VertexVectorOp::GreaterEqual:
+        used.a = used.b = true;
+        break;
+    case VertexVectorOp::None: case VertexVectorOp::Zero:
+        break;
+    }
+    return used;
+}
+
 // Visit operands used by emitted operations, including reads whose results are
 // unused. This is not shader liveness/dead-code elimination.
 template<class Visit>inline bool VisitVertexOperands(const VertexInstructionReader&program,Visit&&visit){
     for(size_t n=0;n<program.Size();++n){
         const auto i=program.Read(n);
         if(uint8_t(i.vector)>uint8_t(VertexVectorOp::Zero)||uint8_t(i.scalar)>uint8_t(VertexScalarOp::Lit))return false;
-        bool a=false,b=false,c=i.scalar!=VertexScalarOp::None;
-        switch(i.vector){
-        case VertexVectorOp::Move:case VertexVectorOp::AddressFloor:a=true;break;
-        case VertexVectorOp::Add:a=c=true;break;
-        case VertexVectorOp::MultiplyAdd:a=b=c=true;break;
-        case VertexVectorOp::Multiply:case VertexVectorOp::Dot3:case VertexVectorOp::DotHomogeneous:
-        case VertexVectorOp::Dot4:case VertexVectorOp::Distance:case VertexVectorOp::Minimum:
-        case VertexVectorOp::Maximum:case VertexVectorOp::Less:case VertexVectorOp::GreaterEqual:a=b=true;break;
-        case VertexVectorOp::None:case VertexVectorOp::Zero:break;
-        }
-        if((a&&!visit(i.a))||(b&&!visit(i.b))||(c&&!visit(i.c)))return false;
+        const auto used = UsedVertexOperands(i);
+        if ((used.a && !visit(i.a)) || (used.b && !visit(i.b)) || (used.c && !visit(i.c))) return false;
         if(i.end)break;
     }
     return true;

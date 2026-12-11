@@ -71,13 +71,7 @@ void MarkDirtyData(uint32_t data) {
 }
 
 uint64_t DirtyEpoch(uint32_t data) {
-    static const bool indexed = [] {
-        const char* value = std::getenv("TEMP_RECOMP_DIRTY_IMAGE_INDEX");
-        if (!value || !std::strcmp(value, "1")) return true;
-        if (!std::strcmp(value, "0")) return false;
-        throw std::invalid_argument("TEMP_RECOMP_DIRTY_IMAGE_INDEX must be 0 or 1");
-    }();
-    return indexed ? g_dirty.Read(data) : g_dirty.ReadExact(data);
+    return g_dirty.Read(data);
 }
 
 }  // namespace gpu

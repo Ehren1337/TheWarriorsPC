@@ -1,5 +1,6 @@
 #include "core/log.h"
 #include "core/profile.h"
+#include "disc_image_paths.h"
 #include "filesystem_services.h"
 #include "kernel_exports.h"
 #include "kernel_object_services.h"

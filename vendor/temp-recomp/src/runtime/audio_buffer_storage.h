@@ -48,6 +48,13 @@ inline bool AudioBufferPages(uint32_t data, uint32_t bytes, uint32_t& pages) noe
     return true;
 }
 
+inline bool AudioBufferPageRun(uint32_t data, uint32_t bytes, AudioPageRun& run) noexcept {
+    uint32_t pages = 0;
+    if (!AudioBufferPages(data, bytes, pages)) return false;
+    run = {pages ? data & ~(AudioGuestPageBytes - 1) : 0u, pages};
+    return true;
+}
+
 struct AudioBufferBacking {
     uint32_t data, bytes, owned, owned_bytes;
 };
@@ -58,18 +65,24 @@ struct AudioBufferResourceKind {
     bool stream, mix_input, spatial;
 };
 
+// A buffer's pages are a shared run (AudioPageRuns); its own lease holds no
+// pages, so a lease change leaves the page check valid.
 inline bool ReserveAudioBuffer(AudioResourceBudget& budget, AudioResourceLease& lease,
+                               AudioPageRuns& runs, AudioPageRef& pages,
                                AudioBufferResourceKind kind, AudioBufferBacking backing,
-                               bool hardware) noexcept {
+                               bool hardware) {
     AudioResourceAmounts wanted{};
     wanted.allocated_bytes = AudioSystemBytes(kind.object_bytes) + AudioContiguousBytes(backing.owned_bytes);
+    AudioPageRun run{};
     if (hardware) {
         const uint32_t slots = AudioVoiceSlots(kind.channels, kind.mix_input);
         (kind.spatial ? wanted.voices_3d : wanted.voices_2d) = slots;
-        if (!kind.stream && !AudioBufferPages(backing.data, backing.bytes, wanted.buffer_pages))
+        if (!kind.stream && !AudioBufferPageRun(backing.data, backing.bytes, run))
             return false;
     }
-    return lease.try_replace(budget, wanted);
+    if (!runs.can_replace(pages, run) || !lease.try_replace(budget, wanted)) return false;
+    if (!runs.replace(pages, run)) throw std::logic_error("Native sound pages changed during a reservation");
+    return true;
 }
 
 struct AudioBufferChange {
@@ -123,6 +136,7 @@ template<class Allocate, class Free>
 AudioBufferChange ReplaceAudioBuffer(AudioBufferBacking previous, uint32_t data, uint32_t bytes,
                                      AudioBufferResourceKind kind, bool hardware,
                                      AudioResourceBudget& budget, AudioResourceLease* lease,
+                                     AudioPageRuns& runs, AudioPageRef* pages,
                                      Allocate&& allocate, Free&& free) {
     using Result = AudioBufferChange::Result;
     if (data == previous.data && bytes == previous.bytes)
@@ -133,14 +147,16 @@ AudioBufferChange ReplaceAudioBuffer(AudioBufferBacking previous, uint32_t data,
 
     const uint32_t retained = data == previous.owned ? data : 0;
     AudioBufferBacking next{data, bytes, retained, retained ? previous.owned_bytes : (!data ? bytes : 0)};
+    if (lease && !pages) throw std::logic_error("Native sound buffer has no page reference");
     const auto charge = lease ? lease->amounts() : AudioResourceAmounts{};
-    if (lease && !ReserveAudioBuffer(budget, *lease, kind, next, hardware))
+    const auto charged_run = pages ? pages->run() : AudioPageRun{};
+    if (lease && !ReserveAudioBuffer(budget, *lease, runs, *pages, kind, next, hardware))
         return {Result::Capacity, previous};
     if (data || !bytes)
         return {Result::Replaced, next};
 
     const auto rollback = [&] {
-        if (lease && !lease->try_replace(budget, charge))
+        if (lease && (!lease->try_replace(budget, charge) || !runs.replace(*pages, charged_run)))
             throw std::logic_error("Native sound resource rollback lost its owner");
     };
     try {
@@ -154,11 +170,10 @@ AudioBufferChange ReplaceAudioBuffer(AudioBufferBacking previous, uint32_t data,
         return {Result::Allocation, previous};
     }
 
-    // The provisional page charge at address zero covers a valid aligned
-    // allocation exactly. Recheck unaligned or wrapping backing before use.
+    // The provisional run at address zero has the page count of an aligned
+    // allocation. Take the allocation's own run, which no other buffer shares.
     if (lease && hardware && !kind.stream &&
-        ((next.data & (AudioGuestPageBytes - 1)) || uint64_t(next.data) + bytes > uint64_t(UINT32_MAX) + 1) &&
-        !ReserveAudioBuffer(budget, *lease, kind, next, true)) {
+        !ReserveAudioBuffer(budget, *lease, runs, *pages, kind, next, true)) {
         rollback();
         free(next.owned);
         return {Result::Capacity, previous};

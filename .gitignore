@@ -27,6 +27,7 @@ __pycache__/
 !/research/STATUS.md
 !/research/audio-routing.md
 !/research/calculated-audio.md
+/captures/
 !/vendor/temp-recomp/
 !/vendor/temp-recomp/**
 /vendor/temp-recomp/**/__pycache__/

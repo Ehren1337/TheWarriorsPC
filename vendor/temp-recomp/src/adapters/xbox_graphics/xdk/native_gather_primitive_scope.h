@@ -5,7 +5,7 @@
 namespace d3d {
 class NativeGatherPrimitiveScope {
     struct State {
-        std::unique_lock<std::recursive_mutex>graphics;mem::BackingLease backing;NativePrimitiveHost host;
+        std::unique_lock<temp_recomp::GuestRecursiveMutex>graphics;mem::BackingLease backing;NativePrimitiveHost host;
         X86Context&ctx;temp_recomp::NativeGatherPrimitiveTransaction transaction;int exceptions;
         uint32_t calls=0,words=0;
         State(X86Context&c,uint8_t*base,const temp_recomp::NativeGatherPrimitiveRegion&r,const temp_recomp::NativeGatherBodyProof*proof=nullptr):graphics(Lock()),backing(),host{base,backing},ctx(c),transaction(c,r,host,proof),exceptions(std::uncaught_exceptions()){}

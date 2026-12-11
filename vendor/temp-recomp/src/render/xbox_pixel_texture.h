@@ -24,6 +24,7 @@ SOFTWARE.
 // Native texture-stage operations. Source bit fields belong in the XDK adapter.
 #pragma once
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <stdexcept>
 namespace gpu {
@@ -46,10 +47,29 @@ struct PixelTextureModes {
     std::array<PixelTextureOp,4> operations{};
     bool operator==(const PixelTextureModes&)const=default;
 };
-inline bool ValidPixelTextureModes(const PixelTextureModes& modes)noexcept{
-    for(unsigned i=0;i<4;++i){const auto op=modes.operations[i];if(op>PixelTextureOp::ReflectConstantEye)return false;if(op==PixelTextureOp::ReflectConstantEye&&i!=3)return false;}
-    return true;
+inline constexpr uint32_t PixelTextureModeBytes(const PixelTextureModes& modes) noexcept {
+    if constexpr (std::endian::native == std::endian::little) {
+        return std::bit_cast<uint32_t>(modes.operations);
+    } else {
+        const auto& operation = modes.operations;
+        return uint32_t(operation[0]) | (uint32_t(operation[1]) << 8) |
+            (uint32_t(operation[2]) << 16) | (uint32_t(operation[3]) << 24);
+    }
 }
+
+// Each byte gets a bias of 127 minus its allowed maximum. If the input
+// high bits are clear, the sums stay below 255, so no carry crosses a byte.
+inline constexpr bool PixelTextureModeBytesFit(uint32_t bytes, uint32_t bias) noexcept {
+    return ((bytes | (bytes + bias)) & 0x80808080u) == 0;
+}
+
+inline bool ValidPixelTextureModes(const PixelTextureModes& modes) noexcept {
+    constexpr uint32_t last = uint32_t(PixelTextureOp::ReflectConstantEye);
+    static_assert(last > 0 && last < 128);
+    constexpr uint32_t bias = (128 - last) * 0x00010101u | ((127 - last) << 24);
+    return PixelTextureModeBytesFit(PixelTextureModeBytes(modes), bias);
+}
+
 inline bool PixelTextureSamples(PixelTextureOp op)noexcept{
     return op!=PixelTextureOp::Zero&&op!=PixelTextureOp::PassThrough&&op!=PixelTextureOp::ClipPlane&&op!=PixelTextureOp::DotDepth&&op!=PixelTextureOp::DotProduct;
 }

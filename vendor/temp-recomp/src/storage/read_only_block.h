@@ -1,7 +1,7 @@
 #pragma once
 
 // The disc block policy comes from the project's XboxXBERecomp adapter.
-// Retain the MIT notice in vendor/xbox-xbe-recomp/LICENSE.
+// Retain the MIT notice in vendor/licenses/XboxXBERecomp/LICENSE.
 #include <array>
 #include <cstdint>
 #include <span>

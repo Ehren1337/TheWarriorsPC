@@ -1,5 +1,5 @@
 // Adapted from XboxXBERecomp runtime/app/game_files.cpp (MIT, Copyright (c) 2026 TGP482).
-// See vendor/xbox-xbe-recomp/LICENSE for the accompanying notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the accompanying notice.
 #include "game_source.h"
 
 #include "../runtime/console_sha1.h"
@@ -18,26 +18,20 @@ namespace {
 
 namespace fs = std::filesystem;
 
-fs::path FindAssets(fs::path directory) {
-    std::error_code error;
-    for (int depth = 0; depth < 6; ++depth) {
-        auto assets = directory / "assets";
-        if (fs::is_directory(assets, error)) return assets;
-        if (!directory.has_parent_path() || directory.parent_path() == directory) break;
-        directory = directory.parent_path();
-    }
-    return {};
-}
+enum class DiscExtension { Other, Iso, Xiso };
 
-bool IsIso(const fs::path& path) {
+DiscExtension DiscImageExtension(const fs::path& path) {
     const auto extension = path.extension().native();
-    return extension.size() == 4 && extension[0] == '.' &&
-           (extension[1] == 'i' || extension[1] == 'I') &&
-           (extension[2] == 's' || extension[2] == 'S') &&
-           (extension[3] == 'o' || extension[3] == 'O');
+    const bool xiso = extension.size() == 5 && (extension[1] == 'x' || extension[1] == 'X');
+    const size_t first = xiso ? 2 : 1;
+    if (extension.size() != first + 3 || extension[0] != '.' ||
+        (extension[first] != 'i' && extension[first] != 'I') ||
+        (extension[first + 1] != 's' && extension[first + 1] != 'S') ||
+        (extension[first + 2] != 'o' && extension[first + 2] != 'O')) return DiscExtension::Other;
+    return xiso ? DiscExtension::Xiso : DiscExtension::Iso;
 }
 
-std::string ImageSha1(const std::vector<uint8_t>& image) {
+std::string ImageSha1(std::span<const uint8_t> image) {
     std::array<uint8_t, 20> digest{};
 #ifdef _WIN32
     if (!TryNativeXbeSha1(image, digest))
@@ -57,19 +51,21 @@ std::string ImageSha1(const std::vector<uint8_t>& image) {
     return hex;
 }
 
-bool ReadHostImage(const fs::path& path, std::vector<uint8_t>& image) {
+bool ReadHostImage(const fs::path& path, XbeImageBytes& image) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) return false;
     const std::streamoff bytes = file.tellg();
-    if (bytes < 0 || std::uintmax_t(bytes) > image.max_size() ||
+    if (bytes < 0 || std::uintmax_t(bytes) > std::vector<uint8_t>().max_size() ||
         bytes > (std::numeric_limits<std::streamsize>::max)()) return false;
     if (!file.seekg(0)) return false;
 
-    image.resize(static_cast<size_t>(bytes));
-    if (bytes && !file.read(reinterpret_cast<char*>(image.data()), static_cast<std::streamsize>(bytes)))
+    auto input = XbeImageBytes::Allocate(static_cast<size_t>(bytes));
+    if (bytes && !file.read(reinterpret_cast<char*>(input.data()), static_cast<std::streamsize>(bytes)))
         return false;
     // A file that grew during the read is not an exact copy of the hashed bytes.
-    return file.peek() == std::char_traits<char>::eof() && !file.bad();
+    if (file.peek() != std::char_traits<char>::eof() || file.bad()) return false;
+    image = std::move(input);
+    return true;
 }
 
 }  // namespace
@@ -79,28 +75,10 @@ GameSource FindGameSource(const fs::path& executable_directory, const std::optio
     const auto emit = [&](GameSourceEvent event, const fs::path& source, std::string_view detail = {}) {
         if (report) report(event, source, detail);
     };
-    std::error_code error;
-    fs::path directory;
-    bool explicit_disc = false;
-    if (override_path) {
-        if (override_path->is_absolute())
-            explicit_disc = fs::is_regular_file(*override_path, error);
-        if (explicit_disc)
-            directory = override_path->parent_path();
-        else if (override_path->is_absolute() && fs::is_directory(*override_path, error))
-            directory = *override_path;
-        else {
-            emit(GameSourceEvent::InvalidOverride, *override_path);
-            return {};
-        }
-    } else {
-        directory = FindAssets(executable_directory);
-        if (directory.empty()) return {};
-    }
-
     GameSource selected;
-    auto consider = [&](const fs::path& source, std::vector<uint8_t> image, std::unique_ptr<kernel::Disc> disc) {
-        const std::string sha = ImageSha1(image);
+    const auto consider = [&](const fs::path& directory, const fs::path& source, XbeImageBytes image,
+                              std::unique_ptr<kernel::Disc> disc) {
+        const std::string sha = ImageSha1(image.View());
         const bool exact = sha == expected_sha1;
         emit(exact ? GameSourceEvent::ExactImage : GameSourceEvent::DifferentImage, source, sha);
         if (exact || selected.match == GameSourceMatch::Missing)
@@ -108,37 +86,74 @@ GameSource FindGameSource(const fs::path& executable_directory, const std::optio
                         directory, source, std::move(image), std::move(disc)};
         return exact;
     };
-    auto inspect_disc = [&](const fs::path& path) {
+    const auto inspect_disc = [&](const fs::path& directory, const fs::path& path) {
         auto disc = std::make_unique<kernel::Disc>();
         std::string reason;
         if (!disc->Open(path, reason)) {
             emit(GameSourceEvent::DiscOpenFailed, path, reason);
             return false;
         }
-        std::vector<uint8_t> image;
-        if (!disc->Load(image_name, image)) {
+        const auto* entry = disc->Find(image_name);
+        if (!entry || entry->dir) {
             emit(GameSourceEvent::ImageMissing, path);
             return false;
         }
-        return consider(path, std::move(image), std::move(disc));
+        auto image = XbeImageBytes::Allocate(entry->size);
+        if (disc->Read(*entry, 0, image.data(), entry->size) != entry->size) {
+            emit(GameSourceEvent::ImageMissing, path);
+            return false;
+        }
+        return consider(directory, path, std::move(image), std::move(disc));
+    };
+    const auto inspect_directory = [&](const fs::path& directory) {
+        XbeImageBytes extracted;
+        if (ReadHostImage(directory / image_name, extracted) &&
+            consider(directory, directory, std::move(extracted), nullptr)) return true;
+
+        std::vector<fs::path> iso_images, xiso_images;
+        std::error_code error;
+        for (fs::directory_iterator it(directory, error), end; it != end; it.increment(error)) {
+            const auto extension = DiscImageExtension(it->path());
+            if (extension == DiscExtension::Other || !it->is_regular_file(error)) continue;
+            auto& images = extension == DiscExtension::Iso ? iso_images : xiso_images;
+            images.push_back(it->path());
+        }
+        // Preserve which image wins in folders that already contain .iso files.
+        for (auto* images : {&iso_images, &xiso_images}) {
+            std::sort(images->begin(), images->end());
+            for (const auto& image : *images)
+                if (inspect_disc(directory, image)) return true;
+        }
+        return false;
     };
 
-    if (explicit_disc) {
-        inspect_disc(*override_path);
-        return selected;
+    std::error_code error;
+    if (override_path) {
+        const auto& source = *override_path;
+        if (source.is_absolute()) {
+            if (fs::is_regular_file(source, error)) {
+                inspect_disc(source.parent_path(), source);
+                return selected;
+            }
+            if (fs::is_directory(source, error)) {
+                inspect_directory(source);
+                return selected;
+            }
+        }
+        emit(GameSourceEvent::InvalidOverride, source);
+        return {};
     }
 
-    std::vector<uint8_t> extracted;
-    if (ReadHostImage(directory / image_name, extracted) && consider(directory, std::move(extracted), nullptr))
-        return selected;
-
-    std::vector<fs::path> images;
-    for (fs::directory_iterator it(directory, error), end; it != end; it.increment(error)) {
-        if (IsIso(it->path()) && it->is_regular_file(error)) images.push_back(it->path());
+    // Keep searching past empty directories and remember the nearest
+    // different release for the confirmation dialog.
+    auto directory = executable_directory;
+    for (int depth = 0; depth < 6; ++depth) {
+        const auto assets = directory / "assets";
+        if (fs::is_directory(assets, error) && inspect_directory(assets)) break;
+        auto parent = directory.parent_path();
+        if (parent.empty() || parent == directory) break;
+        directory = std::move(parent);
     }
-    std::sort(images.begin(), images.end());
-    for (const auto& image : images)
-        if (inspect_disc(image)) break;
     return selected;
 }
 

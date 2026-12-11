@@ -38,7 +38,7 @@ template<class A>void Fields(A&a,gpu::Viewport&v){a(v.x,v.y,v.w,v.h,v.min_z,v.ma
 template<class A>void Fields(A&a,gpu::SurfaceDescription&v){a(v.identity,v.width,v.height);}
 template<class A>void Fields(A&a,TargetSnapshotDescription&v){a(v.logical_width,v.logical_height,v.width,v.height,v.offset_x,v.format);}
 template<class A>void Fields(A&a,gpu::ImageDescription&v){
-    a(v.width,v.height,v.depth,v.levels,v.format,v.flags,v.shadow,v.reserved);
+    a(v.width,v.height,v.depth,v.levels,v.format,v.flags,v.shadow,v.signed_channels);
     if (v.shadow == gpu::kF24ShadowDepth && a.version < 8)
         throw std::invalid_argument("F24 comparison image requires frame archive v8");
 }
@@ -74,9 +74,9 @@ template<class A>void Fields(A&a,gpu::TransformState&v){a(v.view,v.projection,v.
 template<class A>void Fields(A&a,gpu::Material&v){a(v.diffuse,v.ambient,v.specular,v.emissive,v.power);}
 template<class A>void Fields(A&a,gpu::Light&v){a(v.type,v.diffuse,v.specular,v.ambient,v.position,v.direction,v.range,v.falloff,v.attenuation,v.theta,v.phi);}
 template<class A>void Fields(A&a,gpu::TextureCoordinates&v){a(v.set,v.generation,v.transform_components,v.projected,v.input_components);}
-template<class A>void Fields(A&a,gpu::FixedVertexControls&v){a(v.lighting,v.specular,v.local_viewer,v.normalize_normals,v.diffuse,v.specular_material,v.ambient_material,v.emissive,v.ambient,v.texture);}
+template<class A>void Fields(A&a,gpu::FixedVertexControls&v){a(v.lighting,v.specular,v.local_viewer,v.normalize_normals,v.diffuse,v.specular_material,v.ambient_material,v.emissive,v.ambient,v.texture);if(a.version>=10)a(v.vertex_blend);else if(v.vertex_blend)throw std::invalid_argument("Vertex blending requires frame archive v10");if(v.vertex_blend>6)throw std::invalid_argument("Invalid archived vertex blend mode");}
 template<class A>void Fields(A&a,gpu::PixelControls&v){a(v.shading,v.two_sided_lighting,v.alpha_kill_mask);}
-template<class A>void Fields(A&a,gpu::SurfaceClip&v){a(v.x,v.y,v.w,v.h,v.enabled);}
+template<class A>void Fields(A&a,gpu::SurfaceClip&v){a(v.x,v.y,v.w,v.h,v.enabled);if(a.version>=9)a(v.samples.x,v.samples.y);else if(v.samples!=gpu::SampleScale{})throw std::invalid_argument("Multisampled targets require frame archive v9");}
 template<class A>void Fields(A&a,gpu::State&v){a(v.pixel_texture,v.controls,v.pipeline,v.pipeline_dynamic,v.samplers,v.vsc,v.psc,v.viewport,v.scissor_count,v.scissor_exclusive,v.scissors,v.transforms,v.material,v.lights,v.light_enable,v.ss_offset_x,v.ss_offset_y,v.zscale,v.fragment,v.fixed_vertex,v.pixel_controls);if(a.version>=2)a(v.surface_clip);}
 template<class A>void Fields(A&a,gpu::Assembled&v){a(v.vertices,v.indices,v.regs,v.vertex_count,v.topology,v.strip,v.pretransformed,v.decode,v.elements,v.buffer_count,v.index16,v.index_count,v.draw_count,v.base_vertex);if(a.version>=4)a(v.native_fetch);else if(v.native_fetch)throw std::invalid_argument("Packed geometry requires frame archive v4");}
 
@@ -232,7 +232,13 @@ public:
                     floating_depth |= image.description.shadow == gpu::kF24ShadowDepth;
         }
         if (floating_depth && version >= 3 && version < 8) version = 8;
-        if((version!=2&&version!=3&&version!=4&&version!=5&&version!=6&&version!=7&&version!=8)||((!record.visibility_states_.empty()||record.flushes_)&&version<6)||!record.sealed_||expected.size()!=record.targets_.size()||limit>MaxBytes)throw std::invalid_argument("Frame archive requires sealed history and every final target");
+        for (const auto& op : record.operations_)
+            if (const auto* draw = std::get_if<RenderRecord::Draw>(&op);
+                draw && version >= 3 && draw->record->payload_->state.surface_clip.samples != gpu::SampleScale{}) version = 9;
+        for (const auto& op : record.operations_)
+            if (const auto* draw = std::get_if<RenderRecord::Draw>(&op);
+                draw && version >= 3 && draw->record->payload_->state.fixed_vertex.vertex_blend) version = 10;
+        if(version<2||version>10||((!record.visibility_states_.empty()||record.flushes_)&&version<6)||!record.sealed_||expected.size()!=record.targets_.size()||limit>MaxBytes)throw std::invalid_argument("Frame archive requires sealed history and every final target");
         Writer w(limit);w.version=version;w.Count(record.held_images_.size());std::unordered_map<const ImageRecord*,uint32_t>images;
         for(size_t i=0;i<record.held_images_.size();++i){const auto&image=record.held_images_[i];images.emplace(image.get(),uint32_t(i+1));const auto&v=image->View();w(v.description,v.identity,v.revision);w.Blob(v.bytes);}
         w.Count(record.targets_.size());for(size_t i=0;i<record.targets_.size();++i){const auto&t=record.targets_[i];w(t.description,t.depth,t.initial.colour,t.initial.depth,t.initial.stencil);Snapshot(w,t.snapshot);if(!expected[i])throw std::invalid_argument("Missing archive final target");
@@ -257,7 +263,7 @@ public:
         Writer header(28);const std::array<uint8_t,8>magic{'T','R','F','R','A','M','E',0};header.Raw(magic);header(version,uint64_t(w.bytes.size()),archive_detail::Checksum(w.bytes));header.bytes.insert(header.bytes.end(),w.bytes.begin(),w.bytes.end());return std::move(header.bytes);
     }
     static Frame Decode(std::span<const uint8_t>file,size_t limit=MaxBytes){
-        if(limit>MaxBytes||file.size()>limit+28)throw std::length_error("Frame archive file limit");Reader h(file,limit);const std::array<uint8_t,8>magic{'T','R','F','R','A','M','E',0};auto bytes=h.Raw(8);if(!std::equal(magic.begin(),magic.end(),bytes.begin()))throw std::invalid_argument("Not a native frame archive");uint32_t version;uint64_t length,checksum;h(version,length,checksum);if((version!=1&&version!=2&&version!=3&&version!=4&&version!=5&&version!=6&&version!=7&&version!=8)||length!=h.Remaining())throw std::invalid_argument("Unsupported version or frame archive size");auto payload=h.Raw(h.Remaining());if(archive_detail::Checksum(payload)!=checksum)throw std::invalid_argument("Frame archive checksum mismatch");Reader r(payload,limit);r.version=version;Frame frame;frame.record=std::make_shared<RenderRecord>(limit);auto&record=*frame.record;
+        if(limit>MaxBytes||file.size()>limit+28)throw std::length_error("Frame archive file limit");Reader h(file,limit);const std::array<uint8_t,8>magic{'T','R','F','R','A','M','E',0};auto bytes=h.Raw(8);if(!std::equal(magic.begin(),magic.end(),bytes.begin()))throw std::invalid_argument("Not a native frame archive");uint32_t version;uint64_t length,checksum;h(version,length,checksum);if(version<1||version>10||length!=h.Remaining())throw std::invalid_argument("Unsupported version or frame archive size");auto payload=h.Raw(h.Remaining());if(archive_detail::Checksum(payload)!=checksum)throw std::invalid_argument("Frame archive checksum mismatch");Reader r(payload,limit);r.version=version;Frame frame;frame.record=std::make_shared<RenderRecord>(limit);auto&record=*frame.record;
         std::vector<std::shared_ptr<const ImageRecord>>images(1);auto image_count=r.Count(65536);r.Allocate(size_t(image_count)*sizeof(std::shared_ptr<const ImageRecord>));
         for(uint32_t i=0;i<image_count;++i){gpu::ImageView v;r(v.description,v.identity,v.revision);auto data=r.Blob();v.bytes=data;auto owned=CaptureCpuImage(v,{},v.identity,v.revision,limit);if(owned->Bytes()!=data.size())throw std::invalid_argument("Archive image has trailing bytes");images.push_back(std::move(owned));}
         auto target_count=r.Count(128);for(uint32_t i=0;i<target_count;++i){gpu::SurfaceDescription d;bool depth;RenderRecord::InitialClear initial;r(d,depth,initial.colour,initial.depth,initial.stencil);auto snapshot=Snapshot(r,limit),expected=Snapshot(r,limit);if(!expected||expected->Description().logical_width!=d.width||expected->Description().logical_height!=d.height||depth!=IsDepthSnapshot(expected->Description().format))throw std::invalid_argument("Invalid archive final target");

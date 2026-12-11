@@ -11,11 +11,6 @@
 #include <stdexcept>
 
 namespace temp_recomp {
-inline bool GpuImageDecodeEnabled(const char*value){
-    if(!value||std::string_view(value)=="1")return true;
-    if(std::string_view(value)=="0")return false;
-    throw std::invalid_argument("TEMP_RECOMP_GPU_IMAGE_DECODE must be0or1");
-}
 enum class GpuImageEncoding : uint32_t {
     Bgra8, Bgrx8, Bgr565, Bgra1555, Bgrx1555, Bgra4444,
     L8, Al8, A8, La8, Palette8,

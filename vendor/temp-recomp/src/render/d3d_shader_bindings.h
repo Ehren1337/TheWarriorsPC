@@ -4,11 +4,6 @@
 #include <cstdlib>
 #include <stdexcept>
 namespace temp_recomp {
-inline bool ElideUnusedTextureTables(){
-    static const bool enabled=[] {const char*v=std::getenv("TEMP_RECOMP_UNUSED_TEXTURE_TABLES");
-        if(!v||!std::strcmp(v,"1"))return true;if(!std::strcmp(v,"0"))return false;
-        throw std::invalid_argument("TEMP_RECOMP_UNUSED_TEXTURE_TABLES must be0or1");}();return enabled;
-}
 // Unknown/stripped metadata retains all required work. Byte-address vertex
 // input at t4 has its own root SRV and is independent of texture tables.
 inline bool UsesNativeTextureTables(const DxbcReflection& reflection,bool vertex){

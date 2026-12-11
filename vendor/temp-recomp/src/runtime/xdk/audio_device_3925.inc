@@ -32,6 +32,9 @@ HLE_STDCALL(TEMP_DSoundDeviceInitialize, 1) {
     if constexpr(!HAS_TEMP_DSoundDeviceRetain||!HAS_TEMP_DSoundDeviceDrop)
         throw std::logic_error("Older native audio requires original device reference helpers");
     const auto device=a[0];
+#if TEMP_RECOMP_AUDIO_GP
+    LOGI("dsound: initializing older device %08x for GP effects", device);
+#endif
     std::lock_guard<std::recursive_mutex>lock(g_lock);
     {
         mem::BackingLease lease;
@@ -50,6 +53,15 @@ HLE_STDCALL(TEMP_DSoundDeviceInitialize, 1) {
             throw std::invalid_argument("Unsupported non-silent older initial audio buffer");
     }
     try {Start();}catch(const audio::OutputError&e){return e.status;}
+#if TEMP_RECOMP_AUDIO_GP
+    std::unique_ptr<GpListener3925> listener;
+    try {
+        listener = std::make_unique<GpListener3925>();
+        listener->Construct(ctx);
+    } catch (const std::bad_alloc&) {
+        return 0x8007000eu;
+    }
+#endif
     const auto object=mem::AllocSystem(0x40);if(!object)return 0x8007000eu;
     try {
         std::memset(HostPtr(object),0,0x40);
@@ -66,6 +78,11 @@ HLE_STDCALL(TEMP_DSoundDeviceInitialize, 1) {
     // the conditional final-buffer release and the original pool destructor.
     const auto refs=kernel::CallGuest(ctx,SYM(TEMP_DSoundDeviceRetain),&device,1);
     if(refs!=2)throw std::logic_error("Older original audio retain contract changed");
+#if TEMP_RECOMP_AUDIO_GP
+    W32(device + 8, listener->settings.address);
+    W32(device + 12, listener->listener.address);
+    g_gp_listener = std::move(listener);
+#endif
     W32(device+24,object);g_ds=device+8;
     LOGI("dsound: older native device initialized; original 64-byte silent loop");
     return 0;
@@ -88,11 +105,28 @@ HLE_STDCALL(IDirectSoundBuffer_Release, 1) {
     const auto device=voice->default_device;
     if(voice->refs<=0)throw std::logic_error("Invalid older native silent-buffer reference count");
     if(--voice->refs>0)return uint32_t(voice->refs);
+#if TEMP_RECOMP_AUDIO_GP
+    if (g_gp_listener) {
+        if (R32(device + 4) != 1 || R32(device + 8) != g_gp_listener->settings.address ||
+            R32(device + 12) != g_gp_listener->listener.address)
+            throw std::logic_error("Original 3925 listener does not belong to the final device release");
+        W32(device + 8, 0);
+        W32(device + 12, 0);
+        g_gp_session.reset();
+        g_gp_listener.reset();
+        g_gp_progress.notify_all();
+    }
+#endif
     g_voices.erase(object);mem::FreeSystem(object);
     // Original software destruction may acquire the library's own lock.
     // Never acquire it while holding the independent native mixer lock.
     lock.unlock();kernel::CallGuest(ctx,SYM(TEMP_DSoundDeviceDrop),&device,1);lock.lock();
-    if(!R32(SYM(DSound_DeviceSingleton))&&g_ds==device+8)g_ds=0;
+    if(!R32(SYM(DSound_DeviceSingleton))&&g_ds==device+8) {
+#if TEMP_RECOMP_AUDIO_GP
+        g_gp_session.reset();
+#endif
+        g_ds=0;
+    }
     return 0;
 }
 #endif

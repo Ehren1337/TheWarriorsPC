@@ -86,7 +86,7 @@ public:
             if (used_ > 1) --used_;
             return true;
         }
-        const auto& siblings = Current()->children;
+        const auto siblings = Current()->Children();
         auto entry = siblings.end();
         if (ascii_ordered_) {
             entry = std::lower_bound(siblings.begin(), siblings.end(), part,

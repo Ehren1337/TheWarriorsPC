@@ -13,7 +13,9 @@ class D3D12TextureAllocationSizes {
         uint64_t key = 0;
         D3D12_RESOURCE_ALLOCATION_INFO info{};
     };
-    std::array<Entry, 64> entries_{};
+    // Two adjacent entries retain colliding shapes without increasing capacity.
+    using Bucket = std::array<Entry, 2>;
+    std::array<Bucket, 32> entries_{};
 
     static uint64_t Key(const D3D12_RESOURCE_DESC& desc) noexcept {
         constexpr uint32_t max_dimension = 1u << 14;
@@ -32,18 +34,25 @@ class D3D12TextureAllocationSizes {
                (uint64_t(desc.DepthOrArraySize - 1) << 42);
     }
 
-    Entry& Slot(uint64_t key) noexcept {
+    Bucket& Slot(uint64_t key) noexcept {
         const auto mixed = key ^ (key >> 17) ^ (key >> 36);
-        return entries_[(mixed * 0x9e3779b185ebca87ull) >> 58];
+        return entries_[(mixed * 0x9e3779b185ebca87ull) >> 59];
     }
 
-    bool Contains(uint64_t key) noexcept {
-        return key && Slot(key).key == key;
+    const Entry* Find(uint64_t key) noexcept {
+        if (!key) return nullptr;
+        const auto& bucket = Slot(key);
+        if (bucket[0].key == key) return &bucket[0];
+        if (bucket[1].key == key) return &bucket[1];
+        return nullptr;
     }
 
     void Remember(uint64_t key, D3D12_RESOURCE_ALLOCATION_INFO info) noexcept {
-        if (key && info.SizeInBytes && info.SizeInBytes != UINT64_MAX && info.Alignment)
-            Slot(key) = {key, info};
+        if (!key || !info.SizeInBytes || info.SizeInBytes == UINT64_MAX || !info.Alignment)
+            return;
+        auto& bucket = Slot(key);
+        if (bucket[0].key != key) bucket[1] = bucket[0];
+        bucket[0] = {key, info};
     }
 
 public:
@@ -52,7 +61,7 @@ public:
     D3D12_RESOURCE_ALLOCATION_INFO Query(ID3D12Device& device, const D3D12_RESOURCE_DESC& desc) {
         const auto key = Key(desc);
         if (!key) return device.GetResourceAllocationInfo(0, 1, &desc);
-        if (Contains(key)) return Slot(key).info;
+        if (const auto* hit = Find(key)) return hit->info;
         const auto info = device.GetResourceAllocationInfo(0, 1, &desc);
         Remember(key, info);
         return info;
@@ -62,7 +71,7 @@ public:
         ID3D12Device& device, ID3D12Device4* batched,
         const D3D12_RESOURCE_DESC& first, const D3D12_RESOURCE_DESC& second) {
         const auto first_key = Key(first), second_key = Key(second);
-        if (!batched || Contains(first_key) || Contains(second_key))
+        if (!batched || Find(first_key) || Find(second_key))
             return {Query(device, first), Query(device, second)};
         const auto info = QueryD3D12TextureAllocationPair(device, batched, first, second);
         Remember(first_key, info[0]);

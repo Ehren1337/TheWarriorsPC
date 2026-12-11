@@ -24,6 +24,7 @@ SOFTWARE.
 // Carried forward from the project's bundled runtime/gpu/vertex.cpp.
 #include "native_graphics_backend.h"
 #include "native_geometry/resource.h"
+#include "native_geometry/unit_coordinates.h"
 #include "vertex_assembly.h"
 #include "vertex_input_census.h"
 #include "vertex_conversion.h"
@@ -278,6 +279,7 @@ void ResetAssembled(Assembled& out) {
     out.vertices.clear();
     out.indices.clear();
     out.regs = 0;
+    out.unit_converted_inputs = 0;
     out.vertex_count = 0;
     out.topology = Topology::Triangles;
     out.strip = false;
@@ -357,15 +359,22 @@ uint32_t DrawVertex(const State& s, const DrawRange& d, uint32_t i) {
 }
 
 // the input registers fed by a bound stream, also marked in out.regs
-int CollectRegs(const State& s, const auto& layout, int* regs, Assembled& out, const VertexBuffer* host0) {
+int CollectRegs(const State& s, const auto& layout, int* regs, Assembled& out,
+                const VertexBuffer* host0, uint16_t declared = UINT16_MAX) {
     int nregs = 0;
-    for (int r = 0; r < 16; r++) {
-        const auto& in = layout.inputs[size_t(r)];
-        if (in.stream < 0 || !ActiveInput(in.type)) continue;
-        const auto& st = s.streams[size_t(in.stream)];
-        if (!st.vb && !st.data && !(host0 && in.stream == 0)) continue;
-        regs[nregs++] = r;
-        out.regs |= uint16_t(1u << r);
+    const auto consider = [&](unsigned reg) {
+        const auto& input = layout.inputs[reg];
+        if (input.stream < 0 || !ActiveInput(input.type)) return;
+        const auto& stream = s.streams[size_t(input.stream)];
+        if (!stream.vb && !stream.data && !(host0 && input.stream == 0)) return;
+        regs[nregs++] = int(reg);
+        out.regs |= uint16_t(1u << reg);
+    };
+    if (declared == UINT16_MAX) {
+        for (unsigned reg = 0; reg < 16; ++reg) consider(reg);
+    } else {
+        for (uint32_t remaining = declared; remaining; remaining &= remaining - 1)
+            consider(std::countr_zero(remaining));
     }
     return nregs;
 }
@@ -479,18 +488,7 @@ constexpr uint64_t kDenseSpanSlack = 1024;
 // Preserve the existing typed-input UV hint without floating-point operations
 // on the producer thread or CPU reads of write-combined upload memory.
 bool TypedUnitCoordinates(const Assembled&a){
-    if(a.native_fetch||!a.vertices.empty()||!a.vertex_count||a.vertex_count>4096)return false;
-    bool any=false;
-    constexpr uint32_t negative_limit=std::bit_cast<uint32_t>(0.0001f),positive_limit=std::bit_cast<uint32_t>(1.0001f);
-    for(unsigned r=0;r<16;++r){const auto&e=a.elements[r];
-        if(!(a.regs>>r&1)||e.format!=DXGI_FORMAT_R32G32_FLOAT)continue;
-        if(e.buffer>=a.buffer_count)return false;const auto&b=a.buffers[e.buffer];
-        if(!b.src||!b.stride||uint64_t(a.vertex_count)*b.stride>b.bytes||uint64_t(e.offset)+8>b.stride)return false;
-        for(uint32_t v=0;v<a.vertex_count;++v){uint32_t uv[2];std::memcpy(uv,b.src+size_t(v)*b.stride+e.offset,8);
-            for(auto word:uv)if((word&0x80000000u)?(word&0x7fffffffu)>negative_limit:word>positive_limit)return false;}
-        any=true;
-    }
-    return any;
+    return temp_recomp::HasUnitTextureCoordinates<true>(a);
 }
 bool DirectTypedUploads(){
     static const bool enabled=[] {const char*v=std::getenv("TEMP_RECOMP_DIRECT_TYPED_GEOMETRY_UPLOAD");
@@ -854,6 +852,11 @@ bool AssembleConverted(VertexMemoryResolver resolve, const State& s, const auto&
 #endif
             Convert(in.type, src + size_t(id) * stride, &out.vertices[(size_t(v) * nregs + k) * 4]);
         }
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(in.type)>, VertexFormat>) {
+            const auto storage = StorageOf(in.type).storage;
+            if (storage == VertexStorage::Unorm8 || storage == VertexStorage::Bgra8Unorm)
+                out.unit_converted_inputs |= uint16_t(1u << inputs.regs[k]);
+        }
         out.elements[size_t(inputs.regs[k])] = {DXGI_FORMAT_R32G32B32A32_FLOAT, 0, uint16_t(k * 16)};
     }
     out.buffer_count = 1;
@@ -909,7 +912,8 @@ void FvfInputs(uint32_t fvf, VertexShader& vs) {
 }
 
 bool AssembleLayout(VertexMemoryResolver resolve, const State& s,const auto& layout, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* ip, Assembled& out,
-              const VertexBuffer* host0,bool pretransformed,Backend*uploads=nullptr,const PreparedIndexRange16*prepared=nullptr) {
+              const VertexBuffer* host0,bool pretransformed,Backend*uploads=nullptr,const PreparedIndexRange16*prepared=nullptr,
+              uint16_t declared = UINT16_MAX) {
     ResetAssembled(out);
     if (!count || prim < 1 || prim > 10) return false;
 
@@ -948,7 +952,7 @@ bool AssembleLayout(VertexMemoryResolver resolve, const State& s,const auto& lay
         }
     }
     int regs[16];
-    int nregs = CollectRegs(s, layout, regs, out, host0);
+    int nregs = CollectRegs(s, layout, regs, out, host0, declared);
     if (!nregs) return false;
     Inputs inputs = {layout, regs, nregs};
 
@@ -978,9 +982,9 @@ bool UsesNativeGeometryUpload(const State&s,const VertexLayoutDescription&layout
 bool ShaderInputHint(const VertexLayout& layout,uint16_t& regs,uint64_t& decode) {
     regs=0;decode=0;
     if(!kRawVertices)return false;
-    for(unsigned r=0;r<16;++r) {
+    for (uint32_t remaining = layout.DeclaredRegisters(); remaining; remaining &= remaining - 1) {
+        const auto r = std::countr_zero(remaining);
         const auto& input=layout.Description().inputs[r];
-        if(input.type==VertexFormat::None)continue;
         const auto host=HostFormat(input.type);
         if(!host.format||!host.bytes)return false;
         regs|=uint16_t(1u<<r);decode|=uint64_t(host.decode)<<(4*r);
@@ -996,21 +1000,21 @@ bool NativeRawVertexElement(VertexFormat type,uint8_t& format,uint8_t& decode,ui
 
 bool AssembleNativeIndexed(VertexMemoryResolver resolve, const State&s,const VertexLayout&layout,uint32_t prim,const PreparedIndexRange16&range,
                            Assembled&out,Backend*uploads,const VertexBuffer*host0){
-    return AssembleLayout(resolve, s,layout.Description(),prim,0,range.Count(),range.Data(),out,host0,layout.Description().pretransformed,uploads,&range);
+    return AssembleLayout(resolve, s,layout.Description(),prim,0,range.Count(),range.Data(),out,host0,layout.Description().pretransformed,uploads,&range,layout.DeclaredRegisters());
 }
 
 bool AssembleNativeLayout(VertexMemoryResolver resolve, const State&s,const VertexLayout&layout,uint32_t prim,uint32_t start,uint32_t count,
                           const uint8_t*indices,Assembled&out,const VertexBuffer*host0){
-    return AssembleLayout(resolve, s,layout.Description(),prim,start,count,indices,out,host0,layout.Description().pretransformed);
+    return AssembleLayout(resolve, s,layout.Description(),prim,start,count,indices,out,host0,layout.Description().pretransformed,nullptr,nullptr,layout.DeclaredRegisters());
 }
 
 template<class Layout>
 static bool DescribeShaderInputs(const State& s, const Layout& layout, uint32_t prim, uint32_t count,
-                                 const VertexBuffer* host, bool pretransformed, Assembled& output) {
+                                 const VertexBuffer* host, bool pretransformed, Assembled& output, uint16_t declared = UINT16_MAX) {
     if (prim < 1 || prim > 10 || count < MinVertices(prim) || ((prim == 8 || prim == 9) && count < 4))
         return false;
     int registers[16];
-    const int used = CollectRegs(s, layout, registers, output, host);
+    const int used = CollectRegs(s, layout, registers, output, host, declared);
     if (!used) return false;
     const Inputs inputs{layout, registers, used};
     const bool raw = kRawVertices && std::all_of(registers, registers + used, [&](int reg) {
@@ -1044,7 +1048,8 @@ bool DescribeQueuedShaderInputs(const State& s, uint32_t prim, uint32_t count,
     try {
         if (HasNativeVertexLayout(s)) {
             const auto& layout = s.vs->native_layout->Description();
-            return DescribeShaderInputs(s, layout, prim, count, host, layout.pretransformed, output);
+            return DescribeShaderInputs(s, layout, prim, count, host, layout.pretransformed, output,
+                                        s.vs->native_layout->DeclaredRegisters());
         }
         if (!UsesVertexLayout(s) && xdk::NativeFvfLayoutsEnabled()) {
             const auto layout = xdk::FvfVertexLayout(s.vs_handle);
@@ -1067,7 +1072,7 @@ bool Assemble(VertexMemoryResolver resolve, const State& s,uint32_t prim,uint32_
 
 bool AssembleNativeLayoutToUpload(VertexMemoryResolver resolve, const State&s,const VertexLayout&layout,uint32_t prim,uint32_t start,uint32_t count,
     const uint8_t*indices,Assembled&out,Backend&uploads,const VertexBuffer*host0){
-    return AssembleLayout(resolve, s,layout.Description(),prim,start,count,indices,out,host0,layout.Description().pretransformed,&uploads);
+    return AssembleLayout(resolve, s,layout.Description(),prim,start,count,indices,out,host0,layout.Description().pretransformed,&uploads,nullptr,layout.DeclaredRegisters());
 }
 bool AssembleToUpload(VertexMemoryResolver resolve, const State&s,uint32_t prim,uint32_t start,uint32_t count,const uint8_t*indices,Assembled&out,Backend&uploads,const VertexBuffer*host0){
     if(HasNativeVertexLayout(s))return AssembleNativeLayoutToUpload(resolve, s,*s.vs->native_layout,prim,start,count,indices,out,uploads,host0);

@@ -1,0 +1,11 @@
+# Additions to ../layout.toml for a D3D8LTCG image. The compiler specialized the library, but its
+# device record has the 5849 fields. The original library keeps that record and writes its command
+# stream; the runtime reads the record and walks the commands.
+[layout]
+Device_SourceRecord = 5849
+# Record fields the runtime reads in this mode, at the offsets the parent 5849 code uses
+CDevice_RegisterBase = 0x934   # the device init stores the register base it mapped
+CDevice_MultiSampleType = 0x196C # the frame buffer init stores the multisample type
+CDevice_BufferCount = 0x1A10   # and the number of buffers
+CDevice_FenceReport = 0x2488   # the device init stores the fence report page
+DirtyFlags_DeviceInit = 0xFF7F7F # the device init ors it into D3D__DirtyFlags

@@ -12,7 +12,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT.parent / 'temp-recomp/tools'))
+sys.path.insert(0, str((ROOT.parent if (ROOT.parent / 'temp-recomp').is_dir() else ROOT.parent.parent) / 'temp-recomp/tools'))
 import windows_memory
 
 
@@ -70,9 +70,9 @@ def main():
         image = legacy_image
     original = (image.stat().st_size, image.stat().st_mtime_ns)
     binary_hash = digest(exe)
-    helper_paths = [Path(__file__), ROOT.parent / 'temp-recomp/tools/windows_memory.py']
+    helper_paths = [Path(__file__), (ROOT.parent if (ROOT.parent / 'temp-recomp').is_dir() else ROOT.parent.parent) / 'temp-recomp/tools/windows_memory.py']
     if args.present_layout:
-        helper_paths.append(ROOT.parent / 'temp-recomp/tools/windows_present_counter.py')
+        helper_paths.append((ROOT.parent if (ROOT.parent / 'temp-recomp').is_dir() else ROOT.parent.parent) / 'temp-recomp/tools/windows_present_counter.py')
     helper_pins = {str(path.resolve()): digest(path) for path in helper_paths}
     # Only this project/instance receives input and close messages.
     env = {k: v for k, v in os.environ.items()

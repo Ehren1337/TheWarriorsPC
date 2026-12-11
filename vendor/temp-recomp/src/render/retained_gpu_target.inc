@@ -41,7 +41,6 @@ void D3D12Backend::DiscardRenderTargetBacking(uint32_t first, uint32_t bytes) {
             ++at;
             continue;
         }
-        target_usage_.Forget(at->second.data);
         if (draw_rt_ == &at->second) draw_rt_ = nullptr;
         if (draw_ds_ == &at->second) draw_ds_ = nullptr;
         ReleaseTarget(at++);
@@ -51,7 +50,6 @@ void D3D12Backend::DiscardRenderTargetBacking(uint32_t first, uint32_t bytes) {
             ++at;
             continue;
         }
-        target_usage_.Forget(at->first);
         auto& result = at->second;
         for (auto& buffer : result.rb)
             if (buffer) garbage.push_back(std::move(buffer));
@@ -80,16 +78,23 @@ D3D12Backend::CopySource D3D12Backend::PrepareAliasedColorCopy(Target& target) {
     projected.w = projected.gw = target.gw;
     projected.h = projected.gh = target.gh;
     projected.fmt = kBgra;
-    projected.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    auto desc = Texture2DDesc(kBgra, projected.w, projected.h);
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    if (FAILED(dev_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-        projected.state, nullptr, IID_PPV_ARGS(&projected.res))) || !CreateTargetView(projected, false))
+    projected.res = TryShareLateProjection(target);
+    if (projected.res) {
+        projected.state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    } else {
+        projected.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        auto desc = Texture2DDesc(kBgra, projected.w, projected.h);
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            projected.state, nullptr, IID_PPV_ARGS(&projected.res))))
+            throw std::runtime_error("Exact Xbox alias projection allocation failed");
+    }
+    if (!CreateTargetView(projected, false))
         throw std::runtime_error("Exact Xbox alias projection allocation failed");
     try {
-        // Record the centre projection and readback together. ReadBack owns
-        // the real GPU fence, including the temporary projection texture.
+        // Record the centre projection before readback. The frame retains both
+        // textures through completion even if readback setup fails.
         ReprojectRetainedTarget(source, projected, {}, false);
     } catch (...) {
         target.state = source.state;
@@ -176,7 +181,7 @@ std::vector<RetainedRenderTargetPtr> D3D12Backend::TakeRetainedRenderTargets(std
         saved.previous_read = std::move(existing.read);
         if (bound_rt_ == &existing || bound_ds_ == &existing) bound_rt_ = bound_ds_ = nullptr;
         target_views_.Return(existing.depth, existing.view);
-        targets_.erase(at);
+        EraseTarget(at);
     }
     return transfers;
 }
@@ -189,18 +194,37 @@ bool D3D12Backend::RestoreRetainedRenderTarget(const RetainedTargetBinding& bind
             const auto& surface = binding.surface;
             const auto& layout = surface.storage.layout;
             const auto format = (surface.format >> 8) & 255u;
-            if ((format != 0x12 && format != 0x1e) || layout.order != temp_recomp::CopyLayout::Linear ||
-                layout.unit_bytes != 4 || layout.block_width != 1 || layout.block_height != 1 ||
+            // 32-bit (X|A)8R8G8B8, linear (0x12, 0x1E) or swizzled (0x06, 0x07). Swizzled bytes are unswizzled
+            // first: Midnight Club 3 binds a swizzled A8R8G8B8 target over a linear D24S8 buffer of the same size.
+            const bool linear = format == 0x12 || format == 0x1e;
+            const bool swizzled = format == 0x06 || format == 0x07;
+            if ((!linear && !swizzled) || layout.unit_bytes != 4 || layout.block_width != 1 || layout.block_height != 1 ||
                 layout.width != surface.native.width || layout.height != surface.native.height ||
-                layout.pitch < uint64_t(layout.width) * 4 || uint64_t(layout.pitch) * layout.height != seed->bytes.size())
+                (linear && (layout.order != temp_recomp::CopyLayout::Linear || layout.pitch < uint64_t(layout.width) * 4 ||
+                            uint64_t(layout.pitch) * layout.height != seed->bytes.size())) ||
+                (swizzled && (layout.order != temp_recomp::CopyLayout::Morton ||
+                              temp_recomp::CopyMemoryExtent(layout) != seed->bytes.size())))
                 throw std::invalid_argument("Unsupported aliased color seed layout");
             auto slot = FindTargetSlot(surface, false, 0);
             if (slot.it != targets_.end()) return false;
 
+            std::span<const uint8_t> pixels = seed->bytes;
+            uint32_t pitch = layout.pitch;
+            std::vector<uint8_t> unswizzled;
+            if (swizzled) {
+                auto rows = layout;
+                rows.order = temp_recomp::CopyLayout::Linear;
+                rows.pitch = layout.width * 4;
+                unswizzled.resize(size_t(rows.pitch) * layout.height);
+                if (!temp_recomp::CopySurfacePixels({layout, seed->bytes}, {rows, unswizzled}, {}))
+                    throw std::runtime_error("Aliased color seed could not be unswizzled");
+                pixels = unswizzled;
+                pitch = rows.pitch;
+            }
             RetainedGpuTarget source;
             auto& uploads = CurrentFrame().garbage;
             uploads.reserve(uploads.size() + 1);
-            source.resource = CreatePixelTexture(seed->bytes, layout.pitch, layout.width, layout.height);
+            source.resource = CreatePixelTexture(pixels, pitch, layout.width, layout.height);
             if (!source.resource) throw std::runtime_error("Aliased color seed upload failed");
             uploads.push_back(source.resource);
             source.width = layout.width;
@@ -277,13 +301,13 @@ bool D3D12Backend::RestoreRetainedRenderTarget(const RetainedTargetBinding& bind
     target.native_memory = native_surface_memory_;
     CaptureTargetBacking(target, binding.surface);
     target_usage_.Record(slot.data, binding.depth, frame_);
-    auto [at, placed] = targets_.try_emplace(slot.key, std::move(target));
+    auto [at, placed] = InsertTarget(slot.key, std::move(target));
     if (!placed) return false;
 
     auto& restored = at->second;
     if (reproject) {
         if (!CreateTargetResource(restored, binding.surface)) {
-            targets_.erase(at);
+            EraseTarget(at);
             throw std::runtime_error("Retained target reprojection allocation failed");
         }
         if (!CreateTargetView(restored, false)) std::terminate();

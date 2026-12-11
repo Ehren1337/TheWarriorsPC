@@ -46,7 +46,7 @@ class NativeImageSource final : public gpu::ImageSource, public temp_recomp::Enc
     static std::optional<temp_recomp::XboxEncodedImage> InspectEncoded(
         const gpu::ImageView& v, const uint32_t* palette) {
         if (!gpu::ValidImageDescription(v) || v.description.format != gpu::ImageFormat::Bgra8 ||
-            v.description.shadow) return std::nullopt;
+            v.description.shadow || v.description.signed_channels) return std::nullopt;
         return temp_recomp::XboxEncodedImage::Inspect(Source(v), v.bytes, palette);
     }
 public:
@@ -63,9 +63,10 @@ public:
         using namespace gpu;const auto&f=Format(d.format);if(f.host==Host::None&&!raw)return {};
         const auto bytes = temp_recomp::XboxEncodedTextureBytes(d, f);
         if (!bytes || uint64_t(d.data) + bytes > UINT64_C(0x100000000)) return {};
-        ImageView v;v.description={d.width,d.height,d.depth,d.levels,
-            f.host==Host::None?ImageFormat::Unknown:f.host==Host::BC1?ImageFormat::BC1:f.host==Host::BC2?ImageFormat::BC2:f.host==Host::BC3?ImageFormat::BC3:f.host==Host::R32F?ImageFormat::R32Float:ImageFormat::Bgra8,
-            uint8_t((d.cube?ImageCube:0)|(d.linear?ImageRectCoordinates:0)|(d.format==0x0b?ImagePalette:0)),uint8_t(f.depth?(temp_recomp::IsF24Depth(d.format)?kF24ShadowDepth:(d.format==0x2c||d.format==0x30)?2:1):0),0};
+        const auto host=HostStorage(d,f);ImageView v;v.description={d.width,d.height,d.depth,d.levels,
+            f.host==Host::None?ImageFormat::Unknown:host==Host::BC1?ImageFormat::BC1:host==Host::BC2?ImageFormat::BC2:host==Host::BC3?ImageFormat::BC3:host==Host::R32F?ImageFormat::R32Float:ImageFormat::Bgra8,
+            uint8_t((d.cube?ImageCube:0)|(d.linear?ImageRectCoordinates:0)|(d.format==0x0b?ImagePalette:0)|
+                    (OpaqueColorFormat(d.format)?ImageOpaqueAlpha:0)),uint8_t(f.depth?(temp_recomp::IsF24Depth(d.format)?kF24ShadowDepth:(d.format==0x2c||d.format==0x30)?2:1):0),0};
         v.identity=d.data;v.resource=resource;v.bytes={static_cast<const uint8_t*>(kernel::HostPtr(d.data)),size_t(bytes)};v.layout_token=uint64_t(d.pitch)<<32|d.format;v.reader=this;
         if(raw&&f.host==Host::None)return v;
         return ValidImage(v)&&!v.bytes.empty()?v:ImageView{};
@@ -94,8 +95,14 @@ public:
     bool Level(const gpu::ImageView&v,uint32_t face,uint32_t level,const uint32_t*palette,bool direct,
                std::vector<uint8_t>&scratch,temp_recomp::ImageRows&rows,bool&borrowed)const override{
         const auto d=Source(v);if(face>=(d.cube?6u:1u)||level>=d.levels)return false;
-        borrowed=direct&&gpu::BorrowTextureLevel(d,level,face,v.bytes,rows);
+        const auto signs=v.description.format==gpu::ImageFormat::Bgra8?v.description.signed_channels:uint8_t(0);
+        borrowed=direct&&!signs&&gpu::BorrowTextureLevel(d,level,face,v.bytes,rows);
         if(!borrowed){uint32_t pitch;gpu::DecodeLevel(d,level,face,v.bytes.data(),palette,scratch,pitch);
+            if(signs){
+                const uint32_t flip=(signs&gpu::ImageSignedBlue?0x80u:0)|(signs&gpu::ImageSignedGreen?0x8000u:0)|
+                                    (signs&gpu::ImageSignedRed?0x800000u:0)|(signs&gpu::ImageSignedAlpha?0x80000000u:0);
+                for(size_t at=0;at+4<=scratch.size();at+=4){uint32_t texel;std::memcpy(&texel,&scratch[at],4);texel^=flip;std::memcpy(&scratch[at],&texel,4);}
+            }
             rows=temp_recomp::PackedImageRows(scratch,pitch,std::max(d.depth>>level,1u));}
         return true;
     }

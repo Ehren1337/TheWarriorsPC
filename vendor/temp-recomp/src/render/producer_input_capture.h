@@ -30,7 +30,9 @@ SOFTWARE.
 namespace temp_recomp {
 class ProducerInputTrace {
  using Writer=archive_detail::Writer;
- static_assert(gpu::State::kDirtyWords==2&&gpu::State::kBlock==64,"Update producer trace schema for the new dirty layout");
+ static_assert(gpu::State::kBlock==64,"Update producer trace schema for the new dirty layout");
+ // The header gives the dirty word count; a record header holds that many marks after its fixed 52 bytes.
+ static constexpr uint32_t Words=uint32_t(gpu::State::kDirtyWords),Head=52+8*Words,Size=Head-4;
  std::filesystem::path root_;std::ofstream file_;size_t used_=0,limit_;uint32_t records_=0;
  uint32_t capture_frames_=1,remaining_frames_=1;
  bool active_=false,finished_=false,owns_lock_=false;
@@ -39,7 +41,7 @@ class ProducerInputTrace {
  void Raw(std::span<const uint8_t>bytes){if(bytes.empty())return;file_.write(reinterpret_cast<const char*>(bytes.data()),std::streamsize(bytes.size()));if(!file_)throw std::runtime_error("Producer trace write failed");used_+=bytes.size();}
  void End(uint32_t reason)noexcept{
   if(!active_)return;
-  try{Writer w(68);w(uint32_t(64),Footer,reason,records_,uint32_t(0),uint32_t(0),uint32_t(0),uint32_t(0),uint32_t(0),uint64_t(0),uint64_t(0),uint64_t(0),uint32_t(reason==0),uint32_t(0));Raw(w.bytes);file_.close();if(!file_)throw std::runtime_error("Producer trace close failed");active_=false;finished_=true;Unlock();
+  try{Writer w(Head);w(Size,Footer,reason,records_,uint32_t(0),uint32_t(0),uint32_t(0),uint32_t(0),uint32_t(0),uint64_t(0),std::array<uint64_t,gpu::State::kDirtyWords>{},uint32_t(reason==0),uint32_t(0));Raw(w.bytes);file_.close();if(!file_)throw std::runtime_error("Producer trace close failed");active_=false;finished_=true;Unlock();
    if(reason==0)std::filesystem::rename(root_/"producer-inputs.partial",root_/"producer-inputs.bin");
   }catch(...){active_=false;finished_=true;file_.close();Unlock();}
  }
@@ -96,10 +98,10 @@ public:
       (kind==3&&(!args[4]||args[4]>0xffff||args[3]!=std::popcount(args[4])*16u))||
       (kind==4&&!payload.empty()&&payload.size()!=uint64_t(args[2])*16))throw std::invalid_argument("Invalid producer payload shape");
    Writer metadata(65536);StateValues(metadata,s);
-   const uint64_t bytes=64u+metadata.bytes.size()+uint64_t(payload.size());
-   if(records_>=8192||bytes>UINT32_MAX||bytes+4+68>limit_-std::min(limit_,used_)){End(1);return 0;}
-   Writer head(68);head(uint32_t(bytes),kind,args,life,uint32_t(metadata.bytes.size()),uint64_t(payload.size()),marks,flags,uint32_t(0));
-   if(head.bytes.size()!=68)throw std::logic_error("Producer record header size");Raw(head.bytes);Raw(metadata.bytes);Raw(payload);return ++records_;
+   const uint64_t bytes=Size+metadata.bytes.size()+uint64_t(payload.size());
+   if(records_>=8192||bytes>UINT32_MAX||bytes+4+Head>limit_-std::min(limit_,used_)){End(1);return 0;}
+   Writer head(Head);head(uint32_t(bytes),kind,args,life,uint32_t(metadata.bytes.size()),uint64_t(payload.size()),marks,flags,uint32_t(0));
+   if(head.bytes.size()!=Head)throw std::logic_error("Producer record header size");Raw(head.bytes);Raw(metadata.bytes);Raw(payload);return ++records_;
   }catch(...){End(2);return 0;}
  }
 };

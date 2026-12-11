@@ -17,6 +17,8 @@ public:
     };
     using Dependencies = std::map<std::weak_ptr<const void>, Dependency, std::owner_less<void>>;
 
+    uint64_t ObservedBatch() const noexcept { return observed_batch_; }
+
     // Both arguments describe the same worker completion watermark, sampled
     // after the worker releases that batch's geometry records. The private
     // counter is cumulative, with unsigned subtraction handling wraparound.

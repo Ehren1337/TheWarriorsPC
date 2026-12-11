@@ -214,8 +214,47 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_CDevice_VertexProgram
 #define XDK_CDevice_VertexProgram 0xFFFFFFFFu
 #endif
+#ifndef XDK_CDevice_VertexInputHandle
+#define XDK_CDevice_VertexInputHandle 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_VertexInputCount
+#define XDK_CDevice_VertexInputCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_VertexInputs
+#define XDK_CDevice_VertexInputs 0xFFFFFFFFu
+#endif
 #ifndef XDK_VertexProgram_Slots
 #define XDK_VertexProgram_Slots 0xFFFFFFFFu
+#endif
+// The build whose original library keeps its own device record while the runtime reads it, where the ordinary
+// tables of that build replace the library instead (D3D8LTCG).
+#ifndef XDK_Device_SourceRecord
+#define XDK_Device_SourceRecord 0xFFFFFFFFu
+#endif
+// The words D3D_SetFence writes: 8 on 5849, 6 on older builds and on 5455.
+#ifndef XDK_SourceFence_PacketWords
+#define XDK_SourceFence_PacketWords 0xFFFFFFFFu
+#endif
+// The bits the library's device init ors into D3D__DirtyFlags: 0xFF7F7F on 5849 and 5455, 0x7F7F on 5233.
+#ifndef XDK_DirtyFlags_DeviceInit
+#define XDK_DirtyFlags_DeviceInit 0xFFFFFFFFu
+#endif
+// The vertex shader the library's device init selects before FVF 2, so that the execution mode is sent: 4 on 5849,
+// 5455 and 5233 (unknown here); 0 where the init selects only FVF 2 (4928).
+#ifndef XDK_DeviceInit_ExecutionModeShader
+#define XDK_DeviceInit_ExecutionModeShader 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_RegisterBase
+#define XDK_CDevice_RegisterBase 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_MultiSampleType
+#define XDK_CDevice_MultiSampleType 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_BufferCount
+#define XDK_CDevice_BufferCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_CDevice_FenceReport
+#define XDK_CDevice_FenceReport 0xFFFFFFFFu
 #endif
 #ifndef XDK_VertexShader_RecordVersion
 #define XDK_VertexShader_RecordVersion 0xFFFFFFFFu

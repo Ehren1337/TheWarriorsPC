@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <utility>
+#include <vector>
 
 namespace temp_recomp {
 
@@ -50,6 +51,8 @@ class D3D12ReclaimedTextureReuse {
         uint64_t keep_through = 0;
     };
     std::array<Entry, 4> entries_{};
+    std::vector<Texture> duplicates_;
+    uint64_t duplicate_fence_ = 0;
 
     static bool Completed(const Entry& entry, uint64_t completed) noexcept {
         return entry.fence && completed != UINT64_MAX && entry.fence <= completed;
@@ -72,7 +75,27 @@ public:
         return false;
     }
 
+    // Admit one large cohort sweep at a time. Each removed texture keeps its
+    // original queue lifetime, with release spread over later presentations.
+    std::vector<Texture>* BeginDuplicateRetirement() noexcept {
+        return duplicates_.empty() ? &duplicates_ : nullptr;
+    }
+
+    size_t PendingDuplicateCount() const noexcept { return duplicates_.size(); }
+
+    void RetireCompletedDuplicates(uint64_t completed) noexcept {
+        if (!duplicate_fence_ || completed == UINT64_MAX || completed < duplicate_fence_) return;
+        constexpr unsigned releases_per_present = 2;
+        for (unsigned i = 0; i < releases_per_present && !duplicates_.empty(); ++i)
+            duplicates_.pop_back();
+        if (duplicates_.empty()) {
+            duplicate_fence_ = 0;
+            std::vector<Texture>{}.swap(duplicates_);
+        }
+    }
+
     void Seal(uint64_t submitted) noexcept {
+        if (!duplicates_.empty() && !duplicate_fence_) duplicate_fence_ = submitted;
         for (auto& entry : entries_) {
             if (entry.texture && !entry.fence) entry.fence = submitted;
         }

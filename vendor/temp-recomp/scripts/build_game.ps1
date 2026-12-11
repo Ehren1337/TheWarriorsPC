@@ -141,7 +141,11 @@ try {
         $GamePath = (Read-Host 'Game project folder (contains native and config)').Trim('"')
     }
     $GamePath = (Resolve-Path -LiteralPath $GamePath).Path
-    if (!(Test-Path -LiteralPath (Join-Path $GamePath 'assets\retail\default.xbe')) -and !$Image -and !$NoPrompt -and !$CheckOnly) {
+    # build_game.py takes a matching image from ISO\ itself.
+    $isoFolderImage = Get-ChildItem -LiteralPath (Join-Path $GamePath 'ISO') -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -in '.iso', '.xiso' } | Select-Object -First 1
+    if (!(Test-Path -LiteralPath (Join-Path $GamePath 'assets\retail\default.xbe')) -and !$Image -and !$isoFolderImage -and
+        !$NoPrompt -and !$CheckOnly) {
         $Image = (Read-Host 'Path to your matching original Xbox ISO').Trim('"')
     }
     $arguments = @($script:Python.Prefix) + @('-B', (Join-Path $PSScriptRoot 'build_game.py'), $GamePath)

@@ -8,6 +8,10 @@
 #include <memory>
 #include <stdexcept>
 namespace gpu {
+// Ended queries whose results are not written yet. The console has no such limit; a title that issues more
+// tests than this before the GPU finishes the oldest makes the next Begin wait for it. 128 made Brute Force
+// (up to about 400 tests a frame) wait and submit to the GPU mid-frame.
+inline constexpr unsigned kVisibilityReportCapacity=1024;
 inline bool NativeVisibilityDeliveryEnabled(){
     static const bool enabled=[] {const char*v=std::getenv("TEMP_RECOMP_NATIVE_VISIBILITY_DELIVERY");
         if(!v||!std::strcmp(v,"0"))return false;if(!std::strcmp(v,"1"))return true;

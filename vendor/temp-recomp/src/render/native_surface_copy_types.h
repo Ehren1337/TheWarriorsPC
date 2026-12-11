@@ -60,5 +60,4 @@ public:
     virtual bool CanCopy(const Surface&,const Surface&)const=0;
     virtual bool Copy(const Surface&,const Surface&,CopyRegions)=0;
 };
-inline bool UseNativeSurfaceCopies(const char*value){return !value||!std::strcmp(value,"1");}
 } // namespace gpu

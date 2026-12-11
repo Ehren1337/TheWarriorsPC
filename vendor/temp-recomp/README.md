@@ -26,6 +26,17 @@ existing game-specific validation requirement.
 
 Use `Build.bat -CheckOnly -NoInstall` to check without installing or compiling.
 For unattended checks, add `-NoPrompt` and set `TEMP_RECOMP_NO_PAUSE=1`.
+
+The build compiles several files at a time: as many as the memory free when it
+starts allows (1.5 GiB each, 2 GiB kept for the system) and one fewer than the
+CPU threads, never fewer than 2. Set `TEMP_RECOMP_BUILD_JOBS` to choose the
+number yourself.
+
+When the disc holds other programs than the game (a demo launcher, for one),
+the build copies only those `.xbe` files from the image into `assets/retail`,
+converts them too and builds each as `<game>_<name>.exe` next to the game, so
+the game can start them from its menus. They are built after the game; if one
+fails to build, the game is still built and that menu entry does nothing.
 If WinGet is missing, install Microsoft's App Installer through the Microsoft
 Store. Restart Windows if an installer requests it, then rerun Build.bat.
 

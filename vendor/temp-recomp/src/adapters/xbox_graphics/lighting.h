@@ -44,6 +44,7 @@ inline gpu::FixedVertexControls ReadFixedVertexControls(const gpu::State& s) {
         out.ambient_material=gpu::MaterialSource(s.rs[gpu::kRsAmbientMaterialSource]&3);
         out.emissive=gpu::MaterialSource(s.rs[gpu::kRsEmissiveMaterialSource]&3);
     }
+    out.vertex_blend=s.rs[gpu::kRsVertexBlend];
     uint32_t color=s.rs[gpu::kRsAmbient];out.ambient={float((color>>16)&255)/255.f,float((color>>8)&255)/255.f,float(color&255)/255.f,float(color>>24)/255.f};
     for(unsigned t=0;t<4;++t) {
         const uint32_t tci=s.tss[t][gpu::kTssTexCoordIndex],ttf=s.tss[t][gpu::kTssTextureTransformFlags];

@@ -4,7 +4,7 @@ import ctypes,hashlib,json,sys,time,zipfile
 ROOT=Path(__file__).resolve().parents[1];work=ROOT/'build/retail/runtime-probe'
 live=json.loads((work/'live.json').read_text());exe=ROOT/'build/retail/Release/warriors_retail.exe'
 assert live['live_input'] and hashlib.sha256(exe.read_bytes()).hexdigest()==live['exe_sha256']
-sys.path.insert(0,str(ROOT.parent/'temp-recomp/tools'));import windows_memory as windows
+sys.path.insert(0,str((ROOT.parent if (ROOT.parent/'temp-recomp').is_dir() else ROOT.parent.parent)/'temp-recomp/tools'));import windows_memory as windows
 kernel=ctypes.WinDLL('kernel32',use_last_error=True)
 kernel.OpenProcess.argtypes=[ctypes.c_uint32,ctypes.c_int,ctypes.c_uint32];kernel.OpenProcess.restype=ctypes.c_void_p
 kernel.QueryFullProcessImageNameW.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_wchar_p,ctypes.POINTER(ctypes.c_uint32)]

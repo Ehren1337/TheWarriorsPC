@@ -156,6 +156,19 @@ struct Ps {
     }
 };
 
+// The channels a texture has signed, read back from what its image stores
+bool ReadsSigned(const PixelKey& k, uint32_t stage, uint32_t channels) {
+    return ((k.tex[stage & 3].rect >> kTexSignedShift) & channels) == channels;
+}
+std::string SignedSample(const TexInfo& t, const std::string& sample) {
+    const uint32_t channels = t.rect >> kTexSignedShift;
+    if (!channels) return sample;
+    auto has = [&](uint32_t bit) { return channels & bit ? "true" : "false"; };
+    return F("signedtex(%s, bool4(%s, %s, %s, %s), %s)", sample.c_str(), has(ImageSignedRed), has(ImageSignedGreen),
+             has(ImageSignedBlue), has(ImageSignedAlpha), t.rect & kTexSignedRaw ? "0, 256" : "128, 128");
+}
+constexpr uint32_t kSignedRgb = ImageSignedRed | ImageSignedGreen | ImageSignedBlue;
+
 // a dot stage's operand: the source stage's rgb, raw or read back as signed bytes
 std::string DotInput(uint32_t map, uint32_t src) {
     switch (map) {
@@ -168,6 +181,9 @@ std::string DotInput(uint32_t map, uint32_t src) {
 
 // texture shader stage i, per its mode
 std::string SampleTexture2D(const TexInfo& texture, int stage, const std::string& uv) {
+    if (texture.flags & (kTexQuincunx | kTexGaussian)) return F("sample_blurred%d(%s)", stage, uv.c_str());
+    if (texture.flags & (kTexClampWithBorderU | kTexClampWithBorderV))
+        return F("sample_clamped%d(%s)", stage, uv.c_str());
     if (texture.flags & kTexArraySlice)
         return F("tex%d.Sample(smp%d, float3(%s, 0.0))", stage, stage, uv.c_str());
     return F("tex%d.Sample(smp%d, %s)", stage, stage, uv.c_str());
@@ -176,7 +192,7 @@ std::string SampleTexture2D(const TexInfo& texture, int stage, const std::string
 std::string TextureCoordinateSuffix(const TexInfo& t, int stage) {
     if (t.shadow == kF24ShadowDepth)
         return F(" * texsize[%d].xy + texsize[%d].zw", stage, stage);
-    return (t.rect ? F(" / texsize[%d].xy", stage) : "") + F(" + texsize[%d].zw", stage);
+    return (t.rect & kTexRect ? F(" / texsize[%d].xy", stage) : "") + F(" + texsize[%d].zw", stage);
 }
 
 std::string TexFetch(const PixelKey& k, int i) {
@@ -190,7 +206,7 @@ std::string TexFetch(const PixelKey& k, int i) {
     auto put = [&](const std::string& v) { return F("float4 t%d = %s;\n", i, v.c_str()); };
     // dpN, or dpNn for stage N + 1's product taken early
     auto dp = [&](int n, int coord, uint32_t map, uint32_t src) {
-        return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, DotInput(map, src).c_str());
+        return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, DotInput(ReadsSigned(k, src, kSignedRgb) ? 0 : map, src).c_str());
     };
     auto tex2d = [&](const std::string& uv) {
         if (t.flags & kTexWide) return F("spreadtap(tex%d, smp%d, %s, spread[%d], %s)", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
@@ -200,18 +216,20 @@ std::string TexFetch(const PixelKey& k, int i) {
         std::string c = Hooks().Cube(t, i, dir);
         return c.empty() ? F("tex%d.Sample(smp%d, %s)", i, i, dir.c_str()) : c;
     };
-    auto sample2 = [&](const std::string& uv) {
+    auto sample2_stored = [&](const std::string& uv) {
         if (t.kind == kTex2D) return tex2d(F("(%s)%s", uv.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube("float3(" + uv + ", 1)");
         if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, float3(%s, 0))", i, i, uv.c_str());
         return std::string("float4(0,0,0,1)");
     };
-    auto sample3 = [&](const std::string& uvw) {
+    auto sample2 = [&](const std::string& uv) { return SignedSample(t, sample2_stored(uv)); };
+    auto sample3_stored = [&](const std::string& uvw) {
         if (t.kind == kTex2D) return tex2d(F("(%s).xy%s", uvw.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube(uvw);
         if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, %s)", i, i, uvw.c_str());
         return std::string("float4(0,0,0,1)");
     };
+    auto sample3 = [&](const std::string& uvw) { return SignedSample(t, sample3_stored(uvw)); };
     auto depth = [&](const std::string& ref) {
         return put(F("%s(tex%d, smp%d, (%s.xy / %s.w)%s, %s, %d, i.pos.xy, texsize[%d].xy)",
                      t.shadow == kF24ShadowDepth ? "shadow_f24" : "shadow", i, i, q, q, norm.c_str(), ref.c_str(),
@@ -231,7 +249,8 @@ std::string TexFetch(const PixelKey& k, int i) {
             return s;
         case 6:
         case 7:  // bump env map: signed du dv through the 2x2 matrix, 7 scales by luminance
-            s = F("float2 duv%d = sbyte(t%u.bgr, 0, 256, 127).xy;\n", i, in);
+            s = ReadsSigned(k, in, ImageSignedBlue | ImageSignedGreen) ? F("float2 duv%d = t%u.bg;\n", i, in)
+                                                                             : F("float2 duv%d = sbyte(t%u.bgr, 0, 256, 127).xy;\n", i, in);
             s += put(sample2(F("%s.xy + float2(dot(bumpmat[%d].xz, duv%d), dot(bumpmat[%d].yw, duv%d))", q, i, i, i, i)));
             if (mode == 7) s += F("t%d *= bumplum[%d].x * t%u.r + bumplum[%d].y;\n", i, i, in, i);
             return s;
@@ -276,7 +295,8 @@ std::string NativeTexFetch(const PixelKey& k, const PixelTextureRouting& routes,
     auto put = [&](const std::string& v) { return F("float4 t%d = %s;\n", i, v.c_str()); };
     // dpN, or dpNn for stage N + 1's product taken early
     auto dp = [&](int n, int coord, PixelDotMapping map, uint32_t src) {
-        return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord, NativeDotInput(map, src).c_str());
+        return F("float dp%d%s = dot(tc%d.xyz, %s);\n", n, coord == n ? "" : "n", coord,
+                 NativeDotInput(ReadsSigned(k, src, kSignedRgb) ? PixelDotMapping::Unsigned : map, src).c_str());
     };
     auto tex2d = [&](const std::string& uv) {
         if (t.flags & kTexWide) return F("spreadtap(tex%d, smp%d, %s, spread[%d], %s)", i, i, uv.c_str(), i, Hooks().ReadScale(t).c_str());
@@ -286,18 +306,20 @@ std::string NativeTexFetch(const PixelKey& k, const PixelTextureRouting& routes,
         std::string c = Hooks().Cube(t, i, dir);
         return c.empty() ? F("tex%d.Sample(smp%d, %s)", i, i, dir.c_str()) : c;
     };
-    auto sample2 = [&](const std::string& uv) {
+    auto sample2_stored = [&](const std::string& uv) {
         if (t.kind == kTex2D) return tex2d(F("(%s)%s", uv.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube("float3(" + uv + ", 1)");
         if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, float3(%s, 0))", i, i, uv.c_str());
         return std::string("float4(0,0,0,1)");
     };
-    auto sample3 = [&](const std::string& uvw) {
+    auto sample2 = [&](const std::string& uv) { return SignedSample(t, sample2_stored(uv)); };
+    auto sample3_stored = [&](const std::string& uvw) {
         if (t.kind == kTex2D) return tex2d(F("(%s).xy%s", uvw.c_str(), norm.c_str()));
         if (t.kind == kTexCube) return cube(uvw);
         if (t.kind == kTex3D) return F("tex%d.Sample(smp%d, %s)", i, i, uvw.c_str());
         return std::string("float4(0,0,0,1)");
     };
+    auto sample3 = [&](const std::string& uvw) { return SignedSample(t, sample3_stored(uvw)); };
     auto depth = [&](const std::string& ref) {
         return put(F("%s(tex%d, smp%d, (%s.xy / %s.w)%s, %s, %d, i.pos.xy, texsize[%d].xy)",
                      t.shadow == kF24ShadowDepth ? "shadow_f24" : "shadow", i, i, q, q, norm.c_str(), ref.c_str(),
@@ -316,7 +338,8 @@ std::string NativeTexFetch(const PixelKey& k, const PixelTextureRouting& routes,
             return s;
         case PixelTextureOp::Bump:
         case PixelTextureOp::BumpLuminance:  // bump env map: signed du dv through the 2x2 matrix, 7 scales by luminance
-            s = F("float2 duv%d = sbyte(t%u.bgr, 0, 256, 127).xy;\n", i, in);
+            s = ReadsSigned(k, in, ImageSignedBlue | ImageSignedGreen) ? F("float2 duv%d = t%u.bg;\n", i, in)
+                                                                             : F("float2 duv%d = sbyte(t%u.bgr, 0, 256, 127).xy;\n", i, in);
             s += put(sample2(F("%s.xy + float2(dot(bumpmat[%d].xz, duv%d), dot(bumpmat[%d].yw, duv%d))", q, i, i, i, i)));
             if (mode == PixelTextureOp::BumpLuminance) s += F("t%d *= bumplum[%d].x * t%u.r + bumplum[%d].y;\n", i, i, in, i);
             return s;
@@ -334,7 +357,7 @@ std::string NativeTexFetch(const PixelKey& k, const PixelTextureRouting& routes,
             return s + put(sample3(F("refl%d", i)));
         case PixelTextureOp::ReflectConstantEye: {
             if(i!=3)throw std::invalid_argument("Native constant-eye reflection requires stage three");
-            auto normal_component=[&](unsigned stage){const auto&r=routes.stages[stage];return F("dot(tc%u.xyz, %s)",stage,NativeDotInput(r.mapping,r.input_stage).c_str());};
+            auto normal_component=[&](unsigned stage){const auto&r=routes.stages[stage];return F("dot(tc%u.xyz, %s)",stage,NativeDotInput(ReadsSigned(k,r.input_stage,kSignedRgb)?PixelDotMapping::Unsigned:r.mapping,r.input_stage).c_str());};
             const auto x=normal_component(1),y=normal_component(2),z=normal_component(3);
             s=F("float3 nrm3 = float3(%s, %s, %s);\n",x.c_str(),y.c_str(),z.c_str());
             s+="float3 refl3 = 2 * nrm3 * dot(nrm3, native_eye.xyz) / dot(nrm3, nrm3) - native_eye.xyz;\n";
@@ -351,6 +374,13 @@ std::string NativeTexFetch(const PixelKey& k, const PixelTextureRouting& routes,
 const char* kPsSbyte = R"(
 // unorm to byte b, less lo under 128 or hi from 128, over d
 float3 sbyte(float3 u, float lo, float hi, float d) { float3 b = u * 255; return (b - (b >= 128 ? hi : lo)) / d; }
+)";
+// a filtered texel with the channels of m back as signed bytes
+const char* kPsSignedTexture = R"(
+float4 signedtex(float4 v, bool4 m, float lo, float hi) {
+    float4 b = v * 255;
+    return m ? max((b - (b >= 128 ? hi : lo)) / 127, -1) : v;
+}
 )";
 const char* kPsTail = R"(float4 spreadtap(Texture2D t, SamplerState s, float2 uv, float4 w, float m) {
     float4 c = 0;
@@ -491,14 +521,14 @@ uint64_t PixelShaderKey(const PixelKey&k){
         uint32_t programmable;
         TexInfo tex[4];
         uint32_t alphakill,flat,two_sided,proj,quad;
-        uint32_t reserved;
+        uint32_t signed_source;
     } key{};
     static_assert(sizeof(NativeKey)==64);
     key.fixed=k.native_fixed_key;key.combiner=k.native_combiner_key;
     key.textures=k.native_textures;key.programmable=k.programmable;
     std::memcpy(key.tex,k.tex,sizeof(key.tex));
     key.alphakill=k.alphakill;key.flat=k.flat;key.two_sided=k.two_sided;
-    key.proj=k.proj;key.quad=k.quad;
+    key.proj=k.proj;key.quad=k.quad;key.signed_source=k.signed_source;
     return Hash(&key,sizeof(key),0x6e61746976657073ull);
 }
 
@@ -521,6 +551,11 @@ std::string PixelHlsl(const PixelKey& k, const PixelCombinerProgram* native, con
         s.insert(at+4,"nointerpolation ");
     }
     s += PsHelpers(arithmetic);
+    for (const auto& texture : k.tex)
+        if (texture.rect >> kTexSignedShift) {
+            s += kPsSignedTexture;
+            break;
+        }
     for (const auto& t : k.tex) {
         if (t.shadow != kF24ShadowDepth) continue;
         s += R"(
@@ -539,6 +574,27 @@ float4 shadow_f24(Texture2D<float> t, SamplerComparisonState s, float2 uv, float
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D"
             : t.kind == kTexCube ? "TextureCube" : array_slice ? "Texture2DArray" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
+        if (t.flags & (kTexClampWithBorderU | kTexClampWithBorderV)) {
+            const auto u = t.flags & kTexClampWithBorderU ? "saturate(uv.x)" : "uv.x";
+            const auto v = t.flags & kTexClampWithBorderV ? "saturate(uv.y)" : "uv.y";
+            const auto coordinate = array_slice ? F("float3(%s, %s, 0)", u, v) : F("float2(%s, %s)", u, v);
+            // Clamp the sample location while keeping the original gradients for mip selection.
+            s += F("float4 sample_clamped%d(float2 uv) { return tex%d.SampleGrad(smp%d, %s, ddx(uv), ddy(uv)); }\n",
+                   i, i, i, coordinate.c_str());
+        }
+        if (t.flags & (kTexQuincunx | kTexGaussian)) {
+            // Centre and the eight texels around it: quincunx weighs the corners 1/8 and the centre 1/2, the 3x3
+            // gaussian 1 2 1 / 2 4 2 / 1 2 1 over 16. A linear texture's coordinates were divided by its size already.
+            const bool quincunx = (t.flags & kTexQuincunx) != 0;
+            const char* at = array_slice ? "float3(uv + d, 0)" : "uv + d";
+            s += F("float4 sample_blurred%d(float2 uv) {\n    float4 c = 0;\n    for (int y = -1; y <= 1; y++)\n"
+                   "        for (int x = -1; x <= 1; x++) {\n            float w = %s;\n"
+                   "            float2 d = float2(x, y) / texsize[%d].xy;\n"
+                   "            c += w * tex%d.SampleLevel(smp%d, %s, 0);\n        }\n    return c;\n}\n",
+                   i, quincunx ? "x == 0 && y == 0 ? 0.5 : x != 0 && y != 0 ? 0.125 : 0"
+                               : "(2 - abs(x)) * (2 - abs(y)) / 16.0",
+                   i, i, i, at);
+        }
     }
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
@@ -609,6 +665,7 @@ float4 shadow_f24(Texture2D<float> t, SamplerComparisonState s, float2 uv, float
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
+            if (t.rect >> kTexSignedShift) body += F("t%d = %s;\n", i, SignedSample(t, F("t%d", i)).c_str());
             body += Hooks().Fetched(t, i);
             if ((k.alphakill >> i) & 1) body += F("if (t%d.a == 0) discard;\n", i);
             const char* dst = stage.output==FixedPixelOutput::Temporary ? "tmp" : "cur";
@@ -638,6 +695,7 @@ float4 shadow_f24(Texture2D<float> t, SamplerComparisonState s, float2 uv, float
             else if (t.kind == kTexCube && !(cube = Hooks().Cube(t, i, F("tc%d.xyz", i))).empty()) body += F("float4 t%d = %s;\n", i, cube.c_str());
             else if (t.kind) body += F("float4 t%d = tex%d.Sample(smp%d, tc%d.xyz);\n", i, i, i, i);
             else body += F("float4 t%d = float4(1,1,1,1);\n", i);
+            if (t.rect >> kTexSignedShift) body += F("t%d = %s;\n", i, SignedSample(t, F("t%d", i)).c_str());
             body += Hooks().Fetched(t, i);
             if ((k.alphakill >> i) & 1) body += F("if (t%d.a == 0) discard;\n", i);
             const char* dst = f[8] == 5 ? "tmp" : "cur";
@@ -648,7 +706,10 @@ float4 shadow_f24(Texture2D<float> t, SamplerComparisonState s, float2 uv, float
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, (misc.w == -1 || misc.w == -2) ? 1 : fogin.a), cur.a);\n";
     }
-    body += "alphatest(outc.a);\n" + Hooks().Output() + "return outc;\n}\n";
+    body += "alphatest(outc.a);\n" + Hooks().Output();
+    // The console's signed blend equations read the fragment's bytes as two's complement: 0xFF is -1/255.
+    if (k.signed_source) body += "{ const float4 b = round(saturate(outc) * 255); outc = (b >= 128 ? b - 256 : b) / 255; }\n";
+    body += "return outc;\n}\n";
     s += body;
     return k.quad ? QuadHlsl(std::move(s)) : s;
 }
@@ -661,7 +722,7 @@ std::string QuadHlsl(std::string s) {
     };
     sub("    float fogamt : TEXCOORD4;\n", "", "    noperspective float4 e : TEXCOORD5;\n");
     sub("    if (abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;\n", "    o.e.xy = p.xy;\n", "");
-    sub("    if (abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;\n", "", "    o.e.zw = p.xy;\n");
+    sub("    if (abs(p.y - 0.5) < 1e-3) p.y = first;\n", "", "    o.e.zw = p.xy;\n");
     sub("    o.pos = cp;\n", "    o.e = float4(sp, (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy);\n", "");
     sub("float4 main(VOut i, bool front", R"(float4 unstretch(float4 t, float4 e) {
     float2 d = e.zw - e.xy, g = float2(ddx(e.x), ddy(e.y));

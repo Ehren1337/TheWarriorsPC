@@ -1,0 +1,94 @@
+# XDK 5344 library data layouts the runtime reads or writes, verified in the one 5344 default.xbe here
+# (Burnout 2: Point of Impact). The D3D8 code is the 5455 code with a record 0x10 shorter: fields below 0x1670
+# keep their 5455 offsets, the tile and scissor records from 0x1694 to 0x17EC sit 0xC lower, and the display
+# driver's record at CDevice_TileController and everything after it 0x10 lower; its fields keep their offsets
+# from that record. Each value below was read from the 5344 body named, or from 5455 and 5344 bodies paired
+# instruction by instruction (same code, other constant).
+# The original library keeps this record and writes its command stream; the runtime reads both.
+[layout]
+Device_SourceRecord   = 5849    # the 5849 record fields, at the offsets below
+CDevice_ReferenceCount = 0x520  # Direct3D_CreateDevice stores 1 there
+CDevice_RegisterBase  = 0x51C   # the device init stores the register base it mapped
+CDevice_Push          = 0x0     # D3D_SetFence reads the cursor
+CDevice_PushThreshold = 0x4     # and compares it with this
+CDevice_Flags         = 0x8     # Direct3D_CreateDevice ors BehaviorFlags & 0x10 into it
+CDevice_BaseVertex    = 0x1C    # D3DDevice_SetIndices stores BaseVertexIndex
+CDevice_Time          = 0x2C    # D3D_SetFence returns it and adds 2
+SourceFence_PacketWords = 6     # D3D_SetFence writes the older 6-word envelope, not the 5849 one
+DirtyFlags_DeviceInit = 0xFF7F7F # the device init ors it into D3D__DirtyFlags
+CDevice_IndexBuffer   = 0x388   # D3DDevice_SetIndices reads the old one and stores the new one
+CDevice_PixelShader   = 0x36C   # D3DDevice_SetPixelShader stores the handle
+CDevice_VertexShader  = 0x37C   # the device init stores the FVF shader object, SetVertexShader the current one
+CDevice_VertexShaderHandle = 0x380
+CDevice_VertexProgramStart = 0x384
+CDevice_ProjectionNear = 0x524  # D3DDevice_SetTransform stores the projection's near plane
+CDevice_ProjectionFar = 0x528   # and its far plane
+CDevice_FvfDepthLimit = 0x52C   # and the scalar the fixed-function program reads when ZEnable is 2
+CDevice_ZScale        = 0x530   # SetRenderTarget writes the depth format's scale
+CDevice_DepthPitch    = 0x534   # the device init stores 0x40, SetRenderTarget the depth pitch
+CDevice_RenderWidth   = 0x53C   # SetViewport and SetScissors read it
+CDevice_RenderHeight  = 0x540
+CDevice_SuperSampleX  = 0x544   # Clear, SetViewport and SetScissors scale X by it
+CDevice_SuperSampleY  = 0x548   # and Y
+CDevice_BackBufferScale = 0x554 # the frame buffer init stores the X scale, Y at +4
+CDevice_AdjustedProjection = 0x560
+CDevice_Transforms    = 0x840   # SetTransform stores at (type + 0x21) * 64
+CDevice_Viewport      = 0xAC0   # SetViewport stores X, Y, Width, Height, MinZ, MaxZ
+CDevice_ScreenSpaceOffset = 0xAD8
+CDevice_Textures      = 0xB68   # D3DDevice_SetTexture reads and stores [stage]
+CDevice_Palettes      = 0xB78   # the device teardown releases them
+CDevice_VertexProgram = 0xC88
+VertexProgram_Slots   = 136
+CDevice_MultiSampleType = 0x154C # the frame buffer init stores the multisample type
+CDevice_RenderTarget  = 0x15E4  # Clear reads it
+CDevice_Depth         = 0x15E8  # GetDepthStencilSurface2 returns it
+CDevice_BufferCount   = 0x15F0  # the frame buffer init stores the number of buffers
+CDevice_BackBuffer    = 0x15F4  # the device init passes it to SetRenderTarget
+CDevice_FrontBuffer   = 0x15F8  # and sizes the display from it
+CDevice_AutoDepth     = 0x1600  # the device init passes it to SetRenderTarget
+CDevice_Tiles         = 0x1694  # SetTile's CPU records (SetTile reads 0x1694)
+CDevice_Scissors      = 0x1754  # SetScissors' rectangles
+CDevice_ScissorCount  = 0x17D4
+CDevice_ScissorExclusive = 0x17D8
+CDevice_DepthBoundsFixed = 0x17DC
+CDevice_DepthBoundsProgram = 0x17E4
+CDevice_DepthBoundsControl = 0x17EC
+CDevice_TileController = 0x17F8  # the device init passes this display driver record to its helpers
+CDevice_VBlankCallback = 0x1988  # display + 0x190, as in 5849
+CDevice_VBlankEvent   = 0x198C  # BlockUntilVerticalBlank waits on it
+CDevice_DisplayFlags  = 0x19AC  # display + 0x1B4
+CDevice_VBlankCount   = 0x19B8  # display + 0x1C0
+CDevice_Field         = 0x19C8  # display + 0x1D0
+CDevice_GammaRamps    = 0x19D4  # display + 0x1DC; SetGammaRamp copies there
+CDevice_GammaPending  = 0x1FD4  # display + 0x7DC
+CDevice_GammaCurrent  = 0x1FDC  # SetGammaRamp compares this slot
+CDevice_SwapCount     = 0x2048  # D3DDevice_Swap increments and returns it
+CDevice_FenceReport   = 0x2058  # the device init stores the fence report page
+CDevice_Size          = 0x2070  # Direct3D_CreateDevice clears 0x81C dwords on failure
+Gamma_RecordVersion   = 5849
+VertexShader_RecordVersion = 5849
+Tile_RecordVersion    = 5849
+Tile_Count            = 8
+Tile_Size             = 24
+# D3D8 globals
+DirtyFlags_Texture    = 0x4800  # SetTexture ors it into D3D__DirtyFlags
+DirtyFlags_TransformView = 0xff0200   # SetTransform's table of dirty bits per type, the same as 5849
+DirtyFlags_TransformProjection = 0x200
+DirtyFlags_TransformTexture = 0x400
+DirtyFlags_TransformWorld = 0x200
+TextureState_Stage    = 32      # SetTextureStageStateNotInline: [stage * 32 + type] dwords
+Stream_Size           = 12      # SetStreamSource indexes the stream table by n * 12
+Stream_Stride         = 0x0
+Stream_Buffer         = 0x8
+PixelShader_Definition = 0x8    # CreatePixelShader stores the definition pointer
+# DSOUND
+CDirectSoundStream_Vtable  = 0x0  # the stream constructor stores the first vtable
+CDirectSoundStream_Vtable2 = 0x4  # and the second
+# the effects image header, read by the routine IDirectSound_DownloadEffectsImage reaches
+EffectsImage_Skip0    = 0x804
+EffectsImage_Skip1    = 0x80C
+EffectsImage_Desc     = 0x818
+# XAPI XPP device type record: XGetDevices returns Current, clears Changed, copies Current to Previous
+XPP_Current           = 0x0
+XPP_Changed           = 0x4
+XPP_Previous          = 0x8

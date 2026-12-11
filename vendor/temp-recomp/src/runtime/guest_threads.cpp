@@ -29,6 +29,7 @@ SOFTWARE.
 
 #include "core/guest_execution_scope.h"
 #include "core/log.h"
+#include "guest_cpu.h"
 #include "guest_dispatch.h"
 #include "guest_kernel_memory.h"
 #include "guest_memory.h"
@@ -154,6 +155,15 @@ void MarkExited(Thread& t, uint32_t code) {
     SignalChanged(t);
 }
 
+void FinishGuestThread(PendingGuestThread& thread, uint32_t code) {
+    // Removing the thread also waits for any live stack dump to finish.
+    // Keep its dispatcher object and address fields available to waiters.
+    Unregister(&thread);
+    thread.ctx = nullptr;
+    mem::FreeStack(thread.stack_top);
+    MarkExited(thread, code);
+}
+
 }  // namespace
 
 void NameHostThread(const char* name) {
@@ -187,6 +197,16 @@ std::vector<ThreadRef> Threads() {
     return g_threads;
 }
 
+void LogGuestThreads(int words) {
+    // The context and its guest stack remain live until unregistration.
+    std::lock_guard lock(g_threads_lock);
+    for (const auto& thread : g_threads) {
+        if (!thread->ctx) continue;
+        LOGI("thread %X", thread->id);
+        LogGuestStack(*thread->ctx, words);
+    }
+}
+
 uint32_t LaunchGuestThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_routine, uint32_t start_routine,
                            uint32_t start_context, bool suspended, uint32_t handle_out, uint32_t id_out) {
     std::shared_ptr<PendingGuestThread> t;
@@ -203,13 +223,17 @@ uint32_t LaunchGuestThread(uint32_t stack_size, uint32_t tls_size, uint32_t syst
         Register(t);
         registered = true;
 
-        auto entry = [t, system_routine, start_routine, start_context] {
-            t_current = t;
+        auto entry = [pending = t, system_routine, start_routine, start_context]() mutable {
+            auto* t = pending.get();
+            t_current = std::move(pending);
             char name[32];
             std::snprintf(name, sizeof(name), "guest %X", t->id);
             NameHostThread(name);
             X86Context ctx;
-            InitContext(*t, ctx);
+            {
+                std::lock_guard lock(g_threads_lock);
+                InitContext(*t, ctx);
+            }
             {
                 std::unique_lock<std::mutex> lock(t->apc_lock);
                 t->resume_cv.wait(lock, [&] { return t->suspend.load() <= 0; });
@@ -217,14 +241,20 @@ uint32_t LaunchGuestThread(uint32_t stack_size, uint32_t tls_size, uint32_t syst
             LOGI("thread %X starts at %08X (%08X, %08X)", t->id, system_routine ? system_routine : start_routine,
                  start_routine, start_context);
             const uint32_t code = RunShutdownAwareEntry([&]() -> uint32_t {
+                struct Processor {
+                    explicit Processor(Thread& t) {
+                        if (temp_recomp::GuestCpu::Enabled())
+                            temp_recomp::GuestCpu::Join(&t, t.cpu_priority, t.suspend);
+                    }
+                    ~Processor() { temp_recomp::GuestCpu::Leave(); }
+                } const processor(*t);
                 const temp_recomp::GuestWorkerScope worker(start_routine, start_context);
                 if (system_routine)
                     return CallGuest(ctx, system_routine, {start_routine, start_context});
                 return CallGuest(ctx, start_routine, {start_context});
             });
             LOGI("thread %X returned %08X", t->id, code);
-            MarkExited(*t, code);
-            Unregister(t.get());
+            FinishGuestThread(*t, code);
             t_current.reset();
         };
 
@@ -294,11 +324,16 @@ std::shared_future<void> StartManagedHostThread(const char* name, std::function<
 
 void ExitThread(uint32_t code) {
     temp_recomp::GuestWorkerScope::BeforeThreadExit();
+    temp_recomp::GuestCpu::Leave();
     Thread* t = Current();
     if (t) {
         LOGI("thread %X exits with %08X", t->id, code);
-        MarkExited(*t, code);
-        Unregister(t);
+        if (auto* guest = dynamic_cast<PendingGuestThread*>(t)) {
+            FinishGuestThread(*guest, code);
+        } else {
+            MarkExited(*t, code);
+            Unregister(t);
+        }
     }
     t_current.reset();
     guest_execution::BeforeThreadExit();
@@ -312,11 +347,13 @@ void ExitThread(uint32_t code) {
 void Resume(Thread& t) {
     std::lock_guard<std::mutex> lock(t.apc_lock);
     if (t.suspend > 0) t.suspend--;
+    if (temp_recomp::GuestCpu::Enabled()) temp_recomp::GuestCpu::Refresh(&t);
     t.resume_cv.notify_all();
 }
 
 uint32_t Suspend(Thread& t) {
     uint32_t prev = uint32_t(t.suspend++);
+    if (temp_recomp::GuestCpu::Enabled()) temp_recomp::GuestCpu::Refresh(&t);
     if (&t == Current()) SuspendPoint();
     return prev;
 }

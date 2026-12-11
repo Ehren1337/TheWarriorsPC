@@ -26,6 +26,7 @@ SOFTWARE.
 // GPU versions concurrently. No borrowed or persistent CPU vertex-byte cache.
 #pragma once
 #include "../runtime/core/host_memory_writes.h"
+#include "content_hash.h"
 #include "native_geometry/record.h"
 #include "native_vertex_fetch.h"
 #include <algorithm>
@@ -35,20 +36,6 @@ SOFTWARE.
 #include <cstring>
 #include <string>
 #include <xmmintrin.h>
-// Reuse the existing vendored integer hash;no runtime dependency or allocation.
-#ifndef XXH_INLINE_ALL
-#define TEMP_GEOMETRY_UNDEF_XXH_INLINE
-#define XXH_INLINE_ALL
-#endif
-#if __has_include("../../vendor/xbox-dependencies/contrib/xxhash/xxhash.h")
-#include "../../vendor/xbox-dependencies/contrib/xxhash/xxhash.h"
-#else
-#include "../../vendor/xbox-xbe-recomp/contrib/xxhash/xxhash.h"
-#endif
-#ifdef TEMP_GEOMETRY_UNDEF_XXH_INLINE
-#undef XXH_INLINE_ALL
-#undef TEMP_GEOMETRY_UNDEF_XXH_INLINE
-#endif
 namespace temp_recomp {
 // Replaying decoded input effects is safe only with masked SSE exceptions.
 // Keep incoming status and add only flags raised by this input operation.

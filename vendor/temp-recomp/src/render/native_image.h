@@ -72,6 +72,14 @@ public:
     // Metadata observation only;must not read source pixels or change rendering.
     virtual void ObserveBinding(ImageBindingUse)const noexcept{}
 
+    // Optional view for readers that permanently own both versions. Valid
+    // for the current CPU bind while the caller keeps this reader alive.
+    // Never retain these pointers for queued GPU work.
+    struct BorrowedBinding {
+        const ImageResource* resource = nullptr;
+        const PaletteVersion* palette = nullptr;
+    };
+    virtual BorrowedBinding BorrowResourceBinding() const noexcept { return {}; }
 };
 // identity names an image, not a guest address. Native applications use packed
 // mip/face data with reader=null and advance revision when its bytes change.
@@ -91,7 +99,7 @@ inline bool ValidImageDescription(const ImageView& v){
     const auto&d=v.description;
     return ImageBound(v) && d.width && d.height && d.depth && d.levels && d.levels<=15 &&
         d.width<=32768 && d.height<=32768 && d.depth<=2048 &&
-        d.format<ImageFormat::Unknown && !(d.flags&~uint8_t(7)) && d.shadow<=kF24ShadowDepth &&
+        d.format<ImageFormat::Unknown && !(d.flags&~uint8_t(15)) && d.shadow<=kF24ShadowDepth &&
         (d.shadow!=kF24ShadowDepth || (d.format==ImageFormat::R32Float && d.depth==1 && !(d.flags&(ImageCube|ImagePalette)))) &&
         (!(d.flags&ImageCube)||(d.depth==1 && d.width==d.height)) &&
         (v.reader || (!(d.flags&ImagePalette) && v.row_alignment &&
@@ -115,7 +123,6 @@ inline bool PackedImageFits(const ImageView& v) {
 }
 inline bool ValidImage(const ImageView&v){return ValidImageDescription(v)&&PackedImageFits(v);}
 
-inline bool UseNativeImages(const char* value){return !value || !std::strcmp(value,"1");}
 // Optional source recorder adapter. Native applications do not need one.
 class ImageSource:public ImageReader {
 public:

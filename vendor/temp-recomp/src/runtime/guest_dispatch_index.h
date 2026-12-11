@@ -27,6 +27,7 @@ SOFTWARE.
 
 #include "compact_function_table.h"
 #include "continuation_addresses.h"
+#include "generated_function_map.h"
 
 #include <cstdint>
 #include <span>
@@ -44,24 +45,19 @@ class GuestDispatchIndex {
 public:
     template<class Mapping>
     void Reset(uint32_t low, uint32_t high, std::span<const Mapping> mappings,
-               std::span<const uint32_t> continuations, bool compact) {
+               std::span<const uint32_t> continuations, bool try_ordered_map = false) {
         if (high < low) throw std::invalid_argument("Invalid dispatch address range");
 
         GuestDispatchIndex next;
         next.low_ = low;
         next.high_ = high;
-        next.use_compact_ = compact;
-        if (compact) {
-            next.compact_.Reset(low, high, mappings,
-                [](const Mapping& value) { return value.guest; },
-                [](const Mapping& value) { return value.host; });
-        } else {
-            next.dense_.resize(high - low);
-        }
+        const auto address = [](const Mapping& value) { return value.guest; };
+        const auto function = [](const Mapping& value) { return value.host; };
+        if (!try_ordered_map || !next.compact_.TryResetOrdered(low, high, mappings, address, function))
+            next.compact_.Reset(low, high, mappings, address, function);
 
         for (const auto& mapping : mappings) {
             if (!next.InRange(mapping.guest)) continue;
-            if (!compact) next.dense_[mapping.guest - low] = mapping.host;
             if (mapping.resume_esp_from_ebp) {
                 next.resume_stacks_[mapping.guest] = mapping.resume_esp_from_ebp;
             } else {
@@ -72,10 +68,28 @@ public:
         *this = std::move(next);
     }
 
+    // The compiler emits a unique, in-range guest address for every host slot.
+    // Borrow that read-only function array for the lifetime of the executable.
+    void ResetGenerated(uint32_t low, uint32_t high, const GeneratedFunctionMap<Function>& mapping,
+                        std::span<const uint32_t> continuations) {
+        if (high < low || mapping.addresses.size() != mapping.functions.size())
+            throw std::invalid_argument("Invalid generated dispatch map");
+        GuestDispatchIndex next;
+        next.low_ = low;
+        next.high_ = high;
+        if (!next.compact_.TryResetGenerated(low, high, mapping.addresses, mapping.functions))
+            throw std::invalid_argument("Invalid generated dispatch addresses");
+        for (const auto& stack : mapping.resume_stacks) {
+            if (!next.InRange(stack.guest) || !stack.offset)
+                throw std::invalid_argument("Invalid generated resume stack");
+            next.resume_stacks_[stack.guest] = stack.offset;
+        }
+        next.continuations_.Reset(low, high, continuations);
+        *this = std::move(next);
+    }
+
     Function Find(uint32_t guest) const noexcept {
-        if (use_compact_) return compact_.Find(guest);
-        if (InRange(guest)) return dense_[guest - low_];
-        return Function{};
+        return compact_.Find(guest);
     }
 
     bool IsContinuation(uint32_t guest) const noexcept {
@@ -89,23 +103,18 @@ public:
         return found == resume_stacks_.end() ? 0 : found->second;
     }
 
-    bool UsesCompactStorage() const noexcept { return use_compact_; }
-    size_t FunctionStorageBytes() const noexcept {
-        return use_compact_ ? compact_.AllocatedBytes() : dense_.capacity() * sizeof(Function);
-    }
+    size_t FunctionStorageBytes() const noexcept { return compact_.AllocatedBytes(); }
 
 private:
     bool InRange(uint32_t guest) const noexcept {
         return guest >= low_ && guest < high_;
     }
 
-    std::vector<Function> dense_;
     CompactFunctionTable<Function> compact_;
     ContinuationAddresses continuations_;
     std::unordered_map<uint32_t, int32_t> resume_stacks_;
     uint32_t low_ = 0;
     uint32_t high_ = 0;
-    bool use_compact_ = false;
 };
 
 } // namespace temp_recomp

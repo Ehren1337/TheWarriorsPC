@@ -30,10 +30,12 @@ SOFTWARE.
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <dbghelp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -50,14 +52,20 @@ SOFTWARE.
 #include "benchmark_frame_cap.h"
 #include "crash_guest_memory.h"
 #include "../audio/output.h"
+#include "../core/diag.h"
 #include "../core/log.h"
+#include "../frame_pause.h"
+#include "../guest_cpu.h"
 #include "../guest_dispatch.h"
 #include "../guest_kernel_memory.h"
+#include "../display_phase.h"
 #include "../host_frame_pacer.h"
 #include "../kernel_lifecycle.h"
 #include "../kernel_thread.h"
+#include "../pause_menu.h"
 #include "../shutdown_state.h"
 #include "../windows_game_host.h"
+#include "../windows_relaunch.h"
 #include "../../input/sdl_gamepad.h"
 #include "../../render/native_graphics_backend.h"
 #include "../../storage/dev_movie.h"
@@ -65,16 +73,20 @@ SOFTWARE.
 #include "image_symbols.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+extern const char kImageDiscPath[];  // where the XBE is on the disc, written by CMake
 
 namespace app {
 
 namespace {
 
 HWND g_hwnd = nullptr;
-constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2;
+constexpr UINT kApplyDisplay = WM_APP + 1, kOpenWindow = WM_APP + 2, kPausePress = WM_APP + 3;
 std::optional<uint32_t> g_benchmark_fps_cap;
 bool g_mode_changed = false;
 bool g_apply_posted = false;  // a display apply is waiting in the queue or running
+// The window of the instance this one replaced (a quick reboot or a restart), until this one opens:
+// it opens on that monitor and, windowed, at that place, maximized if that one was.
+std::optional<temp_recomp::HandedWindow> g_handed;
 
 // Keep only the newest existing dump, so a new one leaves at most two. Dumps are
 // tens of MiB each and are never needed in bulk; unbounded growth wastes disk
@@ -112,6 +124,24 @@ void PruneCrashDumps(const std::filesystem::path& dir) {
     FindClose(find);
 }
 
+// The message of a C++ exception nobody caught, from the type records the compiler attached to it
+const char* UncaughtMessage(const EXCEPTION_RECORD& record) {
+    constexpr DWORD cpp_exception = 0xE06D7363;
+    if (record.ExceptionCode != cpp_exception || record.NumberParameters < 4 || !record.ExceptionInformation[1] ||
+        !record.ExceptionInformation[2]) return nullptr;
+    const auto base = record.ExceptionInformation[3];
+    const auto at = [base](int32_t offset) { return reinterpret_cast<const int32_t*>(base + uint32_t(offset)); };
+    const int32_t* thrown = reinterpret_cast<const int32_t*>(record.ExceptionInformation[2]);
+    const int32_t* types = at(thrown[3]);
+    for (int32_t i = 0; i < types[0]; ++i) {
+        const int32_t* type = at(types[1 + i]);
+        const char* name = reinterpret_cast<const char*>(at(type[1])) + 2 * sizeof(void*);
+        if (!std::strcmp(name, ".?AVexception@std@@"))
+            return reinterpret_cast<const std::exception*>(record.ExceptionInformation[1] + type[2])->what();
+    }
+    return nullptr;
+}
+
 // crash dump in CrashDumps beside the exe
 LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     // Ordinary dump behavior is unchanged.Optional bounded guest pages add
@@ -126,6 +156,7 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
     if (kernel::Thread* t = kernel::Current(); e && t && t->ctx) {
         auto* r = e->ExceptionRecord;
         LOGE("exception %08lX at %p on guest thread %X", r->ExceptionCode, r->ExceptionAddress, t->id);
+        if (const char* message = UncaughtMessage(*r)) LOGE("  %s", message);
         if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2) {
             uint64_t va = r->ExceptionInformation[1], g = uint64_t(reinterpret_cast<uintptr_t>(kernel::g_base));
             LOGE("  %s %llX, guest %08llX", r->ExceptionInformation[0] ? "write" : "read", (unsigned long long)va,
@@ -167,17 +198,143 @@ LONG WINAPI WriteCrashDump(EXCEPTION_POINTERS* e) {
 
 void DumpThreads() {
     gpu::g_capture = true;
-    for (auto& t : kernel::Threads())
-        if (t->ctx) {
-            LOGI("thread %X", t->id);
-            kernel::LogGuestStack(*t->ctx, 32);
+    kernel::LogGuestThreads(32);
+}
+
+// Insert: the frame capture's probe point is where the mouse points, when it is over the window's picture
+void NoteCapturePointer(HWND hwnd) {
+    POINT p{};
+    RECT r{};
+    if (GetCursorPos(&p) && ScreenToClient(hwnd, &p) && GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0)
+        diag::SetCapturePointer(float(p.x) / float(r.right), float(p.y) / float(r.bottom));
+    else
+        diag::SetCapturePointer(-1, -1);
+}
+
+// The title says when the game is paused and, for a few seconds, names a written capture's folder (fullscreen
+// hides the title; the frozen picture and the beep still tell)
+constexpr UINT_PTR kCaptureTitleTimer = 0x3f3;
+// A relaunched window opens without the window animations, as if it were the old one; they come back after this.
+constexpr UINT_PTR kHandedWindowTimer = 0x3f4;
+// Windows animates a window that opens, closes, minimizes or maximizes. Across a relaunch both windows go without:
+// the new one opens over the old one at the same place, and the old one goes away under it.
+void WindowAnimations(HWND hwnd, bool on) {
+    const BOOL disabled = on ? FALSE : TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));
+}
+constexpr uint32_t kNoCapture = ~0u;  // 000000 is a valid folder name
+std::wstring g_plain_title;
+bool g_title_paused = false;
+uint32_t g_title_capture = kNoCapture;
+void ShowCaptureState(HWND hwnd) {
+    if (g_plain_title.empty()) {
+        wchar_t title[256]{};
+        GetWindowTextW(hwnd, title, int(std::size(title)));
+        g_plain_title = title;
+    }
+    std::wstring title = g_plain_title;
+    if (g_title_paused) title += L" - PAUSED";
+    if (g_title_capture != kNoCapture) {
+        wchar_t name[16];
+        std::swprintf(name, std::size(name), L"%06u", g_title_capture);
+        title += L" - frame saved: ";
+        title += name;
+    }
+    SetWindowTextW(hwnd, title.c_str());
+    if (!g_title_paused && g_title_capture == kNoCapture) g_plain_title.clear();
+}
+// A written capture: a short beep, and its folder in the title for five seconds
+void NoteCaptureSaved(HWND hwnd, uint32_t stamp) {
+    g_title_capture = stamp;
+    ShowCaptureState(hwnd);
+    MessageBeep(MB_OK);
+    SetTimer(hwnd, kCaptureTitleTimer, 5000, nullptr);
+}
+
+// The restart buttons were held (pause_menu.h): the disc's main program starts over, as after the console's reset
+// button. The title holds first, so it stops and goes quiet under the overlay's notice, and the handover to the new
+// instance waits off the window thread, which keeps the old window up until the new one has presented.
+std::atomic<bool> g_restarting{false};
+void RestartTitle() {
+    const char* exe = kernel::ImageExe("default.xbe");
+    if (!exe) {
+        LOGW("restart: the disc's default.xbe was not built");
+        return;
+    }
+    if (g_restarting.exchange(true)) return;
+    temp_recomp::TitlePauseMenu().Restarting();
+    if (!temp_recomp::FramePause::Paused()) temp_recomp::FramePause::Toggle();
+    std::thread([exe] { kernel::Restart(exe); }).detach();
+}
+
+// A key or controller button of the pause overlay, on the window thread
+void HandlePause(HWND hwnd, temp_recomp::PauseAction action) {
+    using Request = temp_recomp::PauseMenu::Request;
+    if (diag::CaptureDir().empty() || g_restarting) return;
+    if (action == temp_recomp::PauseAction::Restart) return RestartTitle();
+    if (!temp_recomp::FramePause::Paused() && action != temp_recomp::PauseAction::Toggle) return;
+    auto& menu = temp_recomp::TitlePauseMenu();
+    switch (menu.Handle(action)) {
+        case Request::Toggle:
+            g_title_paused = temp_recomp::FramePause::Toggle();
+            ShowCaptureState(hwnd);
+            break;
+        case Request::Save: {
+            // the frame with its spot: the game runs until that frame is written, then holds on it
+            const auto view = menu.Read();
+            diag::SetCapturePointer(view.x, view.y);
+            DumpThreads();
+            temp_recomp::FramePause::Step();
+            break;
         }
+        case Request::None: break;
+    }
+}
+
+// The mouse over the window's picture, as fractions of it, moves the crosshair
+void PointPause(HWND hwnd, POINT p) {
+    RECT r{};
+    if (GetClientRect(hwnd, &r) && r.right > 0 && r.bottom > 0)
+        temp_recomp::TitlePauseMenu().Point(float(p.x) / float(r.right), float(p.y) / float(r.bottom));
+}
+
+// While paused the overlay takes the keys before the game's keyboard controls do; true when it did
+bool PauseInput(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    using temp_recomp::PauseAction;
+    const bool picking = temp_recomp::TitlePauseMenu().Picking();
+    if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN) {
+        if (!picking) return false;
+        PointPause(hwnd, {LONG(short(LOWORD(lp))), LONG(short(HIWORD(lp)))});
+        if (msg == WM_LBUTTONDOWN) {
+            temp_recomp::TitlePauseMenu().UseKeyboard();
+            HandlePause(hwnd, PauseAction::Accept);
+        }
+        return true;
+    }
+    if (msg != WM_KEYDOWN) return false;
+    if (lp & (LPARAM(1) << 30)) return true;  // a held key repeating
+    temp_recomp::TitlePauseMenu().UseKeyboard();
+    switch (wp) {
+        case VK_UP: HandlePause(hwnd, PauseAction::Up); break;
+        case VK_DOWN: HandlePause(hwnd, PauseAction::Down); break;
+        case VK_LEFT: HandlePause(hwnd, PauseAction::Left); break;
+        case VK_RIGHT: HandlePause(hwnd, PauseAction::Right); break;
+        case VK_RETURN: HandlePause(hwnd, PauseAction::Accept); break;
+        case VK_ESCAPE: HandlePause(hwnd, picking ? PauseAction::Cancel : PauseAction::Toggle); break;
+        case VK_INSERT:
+            HandlePause(hwnd, picking ? PauseAction::Accept : PauseAction::Pick);
+            if (POINT p{}; !picking && GetCursorPos(&p) && ScreenToClient(hwnd, &p)) PointPause(hwnd, p);
+            break;
+    }
+    return true;
 }
 
 // window thread only
 void ApplyNow() {
     const Settings& s = Get();
     HMONITOR mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY);
+    const RECT handed = g_handed ? RECT{g_handed->left, g_handed->top, g_handed->right, g_handed->bottom} : RECT{};
+    if (g_handed) mon = MonitorFromRect(&handed, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
@@ -201,7 +358,16 @@ void ApplyNow() {
         g_mode_changed = ChangeDisplaySettingsExW(mi.szDevice, &dm, nullptr, CDS_FULLSCREEN, nullptr) == DISP_CHANGE_SUCCESSFUL;
         GetMonitorInfoW(mon, &mi);
     }
-    if (s.display_mode == DisplayMode::Windowed) {
+    if (s.display_mode == DisplayMode::Windowed && g_handed) {
+        // the restored rectangle in workspace coordinates; a hidden window is maximized when it opens
+        SetWindowLongPtrW(g_hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | visible);
+        SetWindowPos(g_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof(placement);
+        placement.rcNormalPosition = handed;
+        placement.showCmd = !visible ? SW_HIDE : g_handed->maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        SetWindowPlacement(g_hwnd, &placement);
+    } else if (s.display_mode == DisplayMode::Windowed) {
         RECT r{0, 0, LONG(out.width), LONG(out.height)};
         AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
         int w = r.right - r.left, h = r.bottom - r.top;
@@ -216,15 +382,49 @@ void ApplyNow() {
     }
 }
 
+// How the game window first shows: maximized, windowed, when the instance it replaced was
+int OpenCommand() {
+    const bool maximized = g_handed && g_handed->maximized && Get().display_mode == DisplayMode::Windowed;
+    g_handed.reset();
+    return maximized ? SW_SHOWMAXIMIZED : SW_SHOW;
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     {
         std::lock_guard lock(UiLock());
         if (ImGui::GetCurrentContext() && ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
     }
+    if (temp_recomp::FramePause::Paused() && PauseInput(hwnd, msg, wp, lp)) return 0;
     if (intptr_t result = 0; kGame.message && kGame.message(hwnd, msg, wp, lp, &result)) return result;
     switch (msg) {
         case WM_KEYDOWN:
-            if (wp == VK_F3) DumpThreads();
+            if (lp & (LPARAM(1) << 30)) return 0;  // a held key repeating
+            if (wp == VK_INSERT) {
+                // save a frame at once, with the mouse's spot, and list the guest threads
+                NoteCapturePointer(hwnd);
+                DumpThreads();
+            } else if (wp == VK_ESCAPE) {
+                // capture runs: pause, to catch a glitch that would be gone before Insert
+                temp_recomp::TitlePauseMenu().UseKeyboard();
+                HandlePause(hwnd, temp_recomp::PauseAction::Toggle);
+            }
+            return 0;
+        case kPausePress:
+            HandlePause(hwnd, temp_recomp::PauseAction(wp));
+            return 0;
+        case diag::kCaptureSavedMessage:
+            NoteCaptureSaved(hwnd, uint32_t(wp));
+            return 0;
+        case WM_TIMER:
+            if (wp == kHandedWindowTimer) {
+                KillTimer(hwnd, kHandedWindowTimer);
+                WindowAnimations(hwnd, true);
+                return 0;
+            }
+            if (wp != kCaptureTitleTimer) break;
+            KillTimer(hwnd, kCaptureTitleTimer);
+            g_title_capture = kNoCapture;
+            ShowCaptureState(hwnd);
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
@@ -255,16 +455,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kOpenWindow:
             CloseSplash();
             if (wp) ApplyNow();
-            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, OpenCommand());
             SetForegroundWindow(hwnd);
+            SetTimer(hwnd, kHandedWindowTimer, 1000, nullptr);  // a relaunched window gets its animations back
             return 0;
         case WM_CLOSE:
             // Queued Presents and GPU completion retirement still use this HWND.
             // Request message-loop exit first; kernel::Shutdown drains them while
             // the window is valid, then process teardown destroys the window.
+            temp_recomp::FramePause::Release();  // a paused renderer must reach those presents
             PostQuitMessage(0);
             return 0;
         case WM_DESTROY:
+            temp_recomp::FramePause::Release();
             PostQuitMessage(0);
             return 0;
     }
@@ -295,25 +498,26 @@ std::recursive_mutex& UiLock() {
 }
 
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
+
+void PausePress(temp_recomp::PauseAction action) { PostMessageW(g_hwnd, kPausePress, WPARAM(action), 0); }
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
-bool LowCpuFramePacingEnabled() {
-    static const bool enabled=[] {
-        const char* value=std::getenv("TEMP_RECOMP_LOW_CPU_PACING");
-        if(!value||!std::strcmp(value,"1"))return true;
-        if(!std::strcmp(value,"0"))return false;
-        throw std::invalid_argument("TEMP_RECOMP_LOW_CPU_PACING must be 0 or 1");
-    }();
-    return enabled;
+void HandWindowOver() {
+    if (g_hwnd) WindowAnimations(g_hwnd, false);
 }
 
 uint32_t PacingFrameCap() {
-    return EffectiveFrameCap(Get().fps_cap,g_benchmark_fps_cap);
+    return EffectiveFrameCap(TitleFrameCap(Get().fps_cap, kGame.frame_rates), g_benchmark_fps_cap);
 }
 
 void Pace() {
     static temp_recomp::Win32HostFramePacer pacer;
-    pacer.Pace(PacingFrameCap(),LowCpuFramePacingEnabled());
+    const auto before = temp_recomp::DisplayPhase::Clock::now();
+    const uint32_t cap = PacingFrameCap();
+    const auto flip = temp_recomp::TitleDisplayPhase().TakeNextFlip();
+    pacer.Pace(cap, flip);
+    // A frame held for its flip follows the blanks; it must not move them.
+    if (pacer.Target() != flip) temp_recomp::TitleDisplayPhase().Shown(before, pacer.Target(), cap);
 }
 
 }  // namespace app
@@ -372,9 +576,11 @@ bool PrepareGame(void* context) {
     if (app::Instance() > 1) log += "-" + std::to_string(app::Instance());
     logx::Init((app::ExeDir() / "logs").string(), log, relaunched);
     app::Load();
+    if (!relaunched) temp_recomp::TitlePauseMenu().AnnounceAtStart(app::Get().start_notice_seconds);
     if (app::kGame.init) app::kGame.init();
     try { ConfigureBenchmarkFrameCap(); }
     catch (const std::exception& error) { LOGE("benchmark frame cap: %s", error.what()); return false; }
+    if (relaunched) app::g_handed = temp_recomp::InheritedWindow();
     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
     else app::LogSystem();
 
@@ -392,10 +598,11 @@ bool StartGame(void* context, HWND window) {
     app::g_hwnd = window;
     // behind a splash the window stays hidden until the game's first frame; handed over, it is set up hidden
     if (startup.handover) {
+        app::WindowAnimations(app::g_hwnd, false);  // before it is first shown
         app::ApplyNow();
     } else if (!startup.splash) {
         app::ApplyNow();
-        ShowWindow(app::g_hwnd, SW_SHOW);
+        ShowWindow(app::g_hwnd, app::OpenCommand());
     }
 
     IMGUI_CHECKVERSION();
@@ -406,11 +613,39 @@ bool StartGame(void* context, HWND window) {
     ImGui_ImplWin32_Init(app::g_hwnd);
 
     input::Init();
+    // Takes hold with the first frame after the pause: the renderer looks at it once a frame.
+    temp_recomp::TitlePauseMenu().Add({"Render scale", app::RenderScaleText, [](int step) {
+        using Menu = temp_recomp::PauseMenu;
+        auto& scale = app::Get().render_scale;
+        scale = Menu::StepChoice(Menu::kRenderScales, scale, step);
+        app::Save();
+    }});
+    if (app::kGame.frame_rates.size() > 1)
+        temp_recomp::TitlePauseMenu().Add({"Frame rate", [] { return temp_recomp::PauseMenu::RateText(app::Get().fps_cap); },
+                                           [](int step) {
+            auto& cap = app::Get().fps_cap;
+            cap = temp_recomp::PauseMenu::StepRate(app::kGame.frame_rates, cap, step);
+            app::Save();
+        }});
+    temp_recomp::TitlePauseMenu().Add({"Xbox blur filter",
+                                       [] { return std::string(app::Get().xbox_blur ? "On" : "Off"); }, [](int) {
+        app::Get().xbox_blur = !app::Get().xbox_blur;
+        app::Save();
+    }});
+    temp_recomp::TitlePauseMenu().Add({"Boot notification", [] {
+        const uint32_t seconds = app::Get().start_notice_seconds;
+        return seconds ? std::to_string(seconds) + " secs" : std::string("Off");
+    }, [](int step) {
+        using Menu = temp_recomp::PauseMenu;
+        auto& seconds = app::Get().start_notice_seconds;
+        seconds = Menu::StepChoice(Menu::kAnnounceSeconds, seconds, step);
+        app::Save();
+    }});
     if (app::kGame.window) app::kGame.window(app::g_hwnd);
     std::wstring hdd = app::Instance() > 1 ? L"hdd" + std::to_wstring(app::Instance()) : L"hdd";
     if (app::Instance())
         SetWindowTextW(app::g_hwnd, (std::wstring(app::kGame.title) + L" [" + std::to_wstring(app::Instance()) + L"]").c_str());
-    if (!kernel::Boot(std::move(startup.game.xbe), IMAGE_XBE, startup.game.dir.string(), (app::ExeDir() / hdd).string())) {
+    if (!kernel::BootOwnedImage(std::move(startup.game.xbe), kImageDiscPath, startup.game.dir.string(), (app::ExeDir() / hdd).string())) {
         MessageBoxW(app::g_hwnd, L"The game failed to start, see the log in the logs folder.", app::kGame.short_title,
                     MB_ICONERROR);
         if (app::g_mode_changed) ChangeDisplaySettingsW(nullptr, 0);
@@ -427,6 +662,7 @@ void ReportWindowError(void*, const char* operation, DWORD error) {
 void FinishGame(void*, int code) {
     if (app::g_mode_changed) ChangeDisplaySettingsW(nullptr, 0);
     temp_recomp::RequestShutdown();
+    temp_recomp::GuestCpu::Abandon();  // no stopped thread keeps a lock the rest needs
     audio::StopOutput();
     logx::Flush();
     kernel::Shutdown(code);

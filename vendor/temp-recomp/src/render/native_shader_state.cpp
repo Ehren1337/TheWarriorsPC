@@ -109,6 +109,11 @@ FixedKey MakeFixedKey(const State& s,const FixedVertexControls& controls) {
         }
         f.tex[t]=set|(uint32_t(tc.generation)&7)<<4|(tc.transform_components&7)<<8|(tc.projected?0x800:0)|size<<12;
     }
+    // Vertex blending moves untransformed vertices only; screen space ones keep the key they always had.
+    if(controls.vertex_blend&&!(HasNativeVertexLayout(s)&&s.vs->native_layout->Description().pretransformed)) {
+        if(controls.vertex_blend>6)throw std::invalid_argument("Unsupported fixed function vertex blend mode");
+        f.light|=controls.vertex_blend<<16;
+    }
     return f;
 }
 

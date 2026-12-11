@@ -14,9 +14,9 @@ namespace kernel {
 const xbe::RuntimeImage* g_image = nullptr;
 static temp_recomp::XbeBootSession g_boot;
 
-temp_recomp::XbeBootResult StartKernelImage(std::vector<uint8_t>&& bytes, uint32_t entry,
+temp_recomp::XbeBootResult StartKernelImage(temp_recomp::XbeImageBytes bytes, uint32_t entry,
                                           const temp_recomp::XbeBootHost& host, void* context) {
-    return g_boot.Start(std::move(bytes), entry, host, context, &g_image);
+    return g_boot.StartOwned(std::move(bytes), entry, host, context, &g_image);
 }
 
 #include "kernel/xbe_section_exports.inc"

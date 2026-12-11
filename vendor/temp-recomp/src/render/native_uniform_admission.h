@@ -3,7 +3,7 @@
 #pragma once
 #include "inline_constant_update.h"
 #include "source_address_span.h"
-#include "runtime/uniform_record.h"
+#include "uniform_record.h"
 namespace temp_recomp {
 // Canonical must be stable and unit-stride within each64MiB region,as required
 // by Normalize64MiBAddressSpan. A wholly contained span needs one mapping.

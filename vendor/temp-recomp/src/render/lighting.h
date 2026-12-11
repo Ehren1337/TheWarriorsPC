@@ -53,6 +53,7 @@ struct FixedVertexControls {
     MaterialSource ambient_material=MaterialSource::Material, emissive=MaterialSource::Material;
     std::array<float,4> ambient{};
     std::array<TextureCoordinates,4> texture{};
+    uint32_t vertex_blend=0;  // D3DVERTEXBLENDFLAGS (FixedVertexBlend), 0 off
 };
 static_assert(std::is_trivially_copyable_v<Material> && std::is_standard_layout_v<Material> && sizeof(Material)==68);
 static_assert(offsetof(Material,power)==64);
@@ -60,5 +61,5 @@ static_assert(std::is_trivially_copyable_v<Light> && std::is_standard_layout_v<L
 static_assert(offsetof(Light,diffuse)==4 && offsetof(Light,specular)==20 && offsetof(Light,ambient)==36);
 static_assert(offsetof(Light,position)==52 && offsetof(Light,direction)==64 && offsetof(Light,range)==76);
 static_assert(offsetof(Light,falloff)==80 && offsetof(Light,attenuation)==84 && offsetof(Light,theta)==96 && offsetof(Light,phi)==100);
-static_assert(std::is_trivially_copyable_v<FixedVertexControls> && sizeof(FixedVertexControls)==128);
+static_assert(std::is_trivially_copyable_v<FixedVertexControls> && sizeof(FixedVertexControls)==132);
 } // namespace gpu

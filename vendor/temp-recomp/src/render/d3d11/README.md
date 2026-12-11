@@ -29,10 +29,10 @@ helpers. Storage-buffer creation is raw; structured native buffers can be import
 Shaders must use a flat D3D11 register namespace, not D3D12 register spaces.
 Barrier transitions unbind resource roles; rebind descriptors before subsequent draws.
 
-The bounded smoke checks pass on WARP and RTX with the D3D11 debug layer:
-exact buffer bytes, exact scissored draw pixels, compute output, zero-copy native
-imports, caller-state restoration, semaphore ordering and invalid-input rejection.
-They do not establish complete Urbz rendering parity, all swapchain behavior,
+Its earlier smoke test ran through the old render helpers and was removed with
+them (it remains in Git history); a standalone backend test is still to be
+written. The earlier checks did not establish complete rendering parity, all
+swapchain behavior,
 cross-platform gameplay or a performance improvement.
 
 Immediate interop borrows the same context, retains already-bound native state,

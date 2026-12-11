@@ -25,6 +25,7 @@ SOFTWARE.
 
 #include "cpu/x86_ops.h"
 #include "../core/log.h"
+#include "../guest_backing_lease.h"
 #include "../guest_stack_access.h"
 #include "../guest_memory_layout.h"
 #include "../signed_vertex_quantization.h"
@@ -42,12 +43,14 @@ inline bool NativeSignedVertexQuantizationEnabled() noexcept {
 
 // The caller owns the fully committed guest stack through thread execution.
 [[gnu::always_inline]] inline bool FoldSignedVertexQuantization(X86Context& ctx, uint8_t* base,
-    uint32_t stack_low, uint32_t stack_high, uint32_t continuation) noexcept {
+    uint32_t stack_low, uint32_t stack_high, uint32_t continuation) {
     const uint32_t sp = ctx.esp;
     if ((ctx.fcw & 0xc00) != 0xc00 || ctx.top > 7 || sp < 64 ||
         sp > stack_high || stack_high - sp < 8) return false;
     const uint32_t frame = (sp - 52) & ~15u;
     if (frame < stack_low) return false;
+    const mem::BackingLease backing;
+    if (!backing.AllowsStackConversion(base, frame, sp, 8)) return false;
 
     const auto result = temp_recomp::QuantizeSignedVertex(X86_MEM32(sp + 4), ctx.eax);
     if (!result) return false;
@@ -96,7 +99,7 @@ inline constinit std::atomic<bool> signed_vertex_quantization_reported{false};
 // Bounded fast path for the original CRT conversion used by the vertex
 // packer. The existing binary64 x87 model and its scratch stores are observable.
 [[gnu::always_inline]] inline bool FoldTruncatingCrtX87(X86Context& ctx, uint8_t* base,
-    uint32_t low, uint32_t high) noexcept {
+    uint32_t low, uint32_t high) {
 #if defined(__SSE4_1__) && defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
     const uint32_t sp = ctx.esp;
     if (ctx.top > 7 || (ctx.fcw & 0xc00u) != 0xc00u || sp < 36 ||
@@ -113,6 +116,8 @@ inline constinit std::atomic<bool> signed_vertex_quantization_reported{false};
     // The original path owns fault order if the 24-bit residue store can trap.
     if (exponent >= 1023u && !(ctx.fcw & 0x300u) && !(_mm_getcsr() & _MM_MASK_INEXACT))
         return false;
+    const mem::BackingLease backing;
+    if (!backing.AllowsStackConversion(base, frame, sp, 0)) return false;
 
     int32_t integer = 0;
     if (exponent >= 1023u) {

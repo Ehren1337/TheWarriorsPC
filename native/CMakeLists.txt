@@ -1,7 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
 project(warriors_native LANGUAGES C CXX)
 get_filename_component(GAME_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-set(TEMP_RECOMP_DIR "${GAME_ROOT}/../temp-recomp" CACHE PATH "Existing shared Xbox runtime")
+# The shared SDK beside this folder, else beside its parent
+set(default_sdk "${GAME_ROOT}/../temp-recomp")
+if(NOT EXISTS "${default_sdk}/cmake/NativeXboxRuntime.cmake")
+    set(default_sdk "${GAME_ROOT}/../../temp-recomp")
+endif()
+set(TEMP_RECOMP_DIR "${default_sdk}" CACHE PATH "Existing shared Xbox runtime")
 include("${TEMP_RECOMP_DIR}/cmake/NativeXboxRuntime.cmake")
 include("${TEMP_RECOMP_DIR}/cmake/KeyboardPad.cmake")
 temp_add_native_xbox_game(warriors_retail

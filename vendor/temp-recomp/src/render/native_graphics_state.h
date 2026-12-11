@@ -158,17 +158,40 @@ struct Surface {
     SurfaceStorage storage;
 };
 inline bool SurfaceBound(const Surface&s){return SurfaceDescribed(s.native)||s.header;}
+// A console surface at address 0 has no memory: depth-only passes bind such a colour surface with colour writes off.
+// The renderer binds no target for it.
+inline bool SurfaceMemoryless(const Surface&s){return s.header&&!s.data&&!SurfaceDescribed(s.native);}
 inline uint32_t SurfaceResource(const Surface&s){return SurfaceDescribed(s.native)?s.native.resource:s.header;}
+
+// Storage pixels of the bound target for one pixel of the viewport, clips and vertices: above 1 when it holds
+// several samples a pixel side by side.
+struct SampleScale {
+    uint8_t x = 1, y = 1;
+    bool operator==(const SampleScale&) const = default;
+};
 
 // Raster coverage is independent of the vertex viewport and target storage.
 struct SurfaceClip {
     uint32_t x=0,y=0,w=0,h=0;
     bool enabled=false;
+    SampleScale samples; // not part of the clip; here its bytes cost State none
     bool operator==(const SurfaceClip&)const=default;
 };
 
+struct State;
+// Sees one State's writes, after each Mark, while it is installed in g_state_write_observer: the plain device
+// records what a title's calls write between D3DDevice_BeginPushBuffer and EndPushBuffer (native_push_recording.h).
+struct StateWriteObserver {
+    const State* state = nullptr;
+    virtual void Written(size_t offset, size_t bytes) = 0;
+
+protected:
+    ~StateWriteObserver() = default;
+};
+inline std::atomic<StateWriteObserver*> g_state_write_observer{nullptr};
+
 struct State {
-    PixelTextureModes pixel_texture;       // native operations, captured when source mode state changes
+    PixelTextureModes pixel_texture;      // native operations, captured when source mode state changes
     DrawControls controls;                // native named inputs; no GPU method-indexed table
     std::array<uint32_t, kRsMax> rs{};     // deferred and complex render states by D3DRS
     std::array<std::array<uint32_t, kTssCount>, 4> tss{};
@@ -212,7 +235,7 @@ struct State {
     // another guest thread than the draws, and the old full compare lost no write that way, so neither may two marks of
     // one word. The recorder takes a word with an exchange, so a mark made while it runs stays for its next command.
     // XBE_STATE_VERIFY=1 logs a change no mark covered.
-    static constexpr size_t kBlock = 64, kDirtyWords = 2;
+    static constexpr size_t kBlock = 64, kDirtyWords = 3;
     struct Dirty {
         std::array<std::atomic<uint64_t>, kDirtyWords> words;
         Dirty() { All(); }
@@ -236,6 +259,8 @@ struct State {
             size_t lo = w == first / 64 ? first % 64 : 0, hi = w == last / 64 ? last % 64 : 63;
             dirty.words[w].fetch_or((~0ull << lo) & (~0ull >> (63 - hi)), std::memory_order_release);
         }
+        if (auto* observer = g_state_write_observer.load(std::memory_order_acquire); observer && observer->state == this)
+            observer->Written(at, n);
     }
 };
 inline bool HasNativeVertexProgram(const State& s){return s.vs&&bool(s.vs->native_program);}

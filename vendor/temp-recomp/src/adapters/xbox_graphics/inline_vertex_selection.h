@@ -39,6 +39,7 @@ public:
  bool Pending()const{return pending_;}
  uint32_t Entry()const{return entry_;}
  void Published(){pending_=false;}
+ void Redeclared(){pending_=true;} // Same mode and entry, new declaration.
  void ApiSelected(uint32_t entry){if(entry>=136)throw std::out_of_range("Native API vertex entry exceeds136 slots");entry_=entry;pending_=false;mode_known_=false;}
 };
 }

@@ -6,7 +6,7 @@
 namespace gpu {
 inline uint32_t ApplyPackedPixelConstantColors(DrawControls::CombinerColors&colors,const PixelConstantBindings&bindings,uint32_t first,std::span<const uint32_t>values){
     if(values.empty())return 0;
-    if(first>=8||values.size()>8-first)throw std::invalid_argument("Invalid native packed pixel constant range");
+    if(first>=16||values.size()>16-first)throw std::invalid_argument("Invalid native packed pixel constant range");
     uint32_t mask=0;
     auto apply=[&](uint32_t&target,PixelConstantSource source,unsigned bit){
         const auto index=uint32_t(source);

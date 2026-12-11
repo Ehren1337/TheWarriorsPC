@@ -1,16 +1,17 @@
 // Adapted from XboxXBERecomp runtime/kernel/boot.cpp (MIT, Copyright (c) 2026 TGP482).
-// See vendor/xbox-xbe-recomp/LICENSE for the accompanying notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the accompanying notice.
 #pragma once
+
+#include "../storage/xbe_image_bytes.h"
 
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace kernel {
 
 struct GuestKernelStart {
     uint32_t entry;
-    const std::string& image_name;
+    const std::string& image_name;  // path on the disc, backslash separated
     const std::string& game_directory;
     const std::string& data_directory;
     void (*image_loaded)();
@@ -19,6 +20,6 @@ struct GuestKernelStart {
 
 // Starts the entry thread only after mapping the XBE, binding its imports,
 // mounting Xbox drives, and successfully restoring the host launch state.
-bool StartGuestKernel(std::vector<uint8_t>&& image, GuestKernelStart setup);
+bool StartGuestKernel(temp_recomp::XbeImageBytes image, GuestKernelStart setup);
 
 }  // namespace kernel

@@ -81,6 +81,8 @@ public:
         s.vs=std::move(vs);
         if(source.ps){reserve(sizeof(gpu::PixelShader)+sizeof(gpu::PixelCombinerProgram));auto ps=std::make_shared<gpu::PixelShader>();ps->native_combiner=gpu::CreateNativePixelCombiner(source.ps->native_combiner->Description());s.ps=std::move(ps);}
         if(source.fixed_pixel){reserve(sizeof(gpu::FixedPixelProgram));s.fixed_pixel=gpu::CreateFixedPixelProgram(source.fixed_pixel->Description());}
+        std::array<GeometryRecord::SharedPayload, 4> shared_images;
+        size_t shared_count = 0;
         for(size_t i=0;i<4;++i){
             const bool bound=gpu::ImageBound(source.images[i]);const auto&owner=payload->images[i];
             if(target_stages[i]){
@@ -95,12 +97,20 @@ public:
                     if(gpu::SurfaceDescribed(target->native)&&(source.images[i].identity==target->native.identity||owner->View().identity==target->native.identity))
                         throw std::invalid_argument("CPU image snapshot identity aliases a recorded target");
                 bool counted=false;for(size_t j=0;j<i;++j)counted|=payload->images[j]==owner;
-                if(!counted)reserve(owner->Bytes()+sizeof(ImageRecord));s.images[i]=owner->View();
+                if (!counted) {
+                    const size_t footprint = owner->Bytes() + sizeof(ImageRecord);
+                    reserve(footprint);
+                    if (owner->HasOwnAllocation(owner)) shared_images[shared_count++] = {owner, footprint};
+                }
+                s.images[i] = owner->View();
             }else s.images[i]={};
         }
         // Keep every borrowed shader/image input alive through queued CPU upload.
-        // Existing geometry budget now counts the retained draw payload as well.
-        geometry_=GeometryRecord::CaptureCpu(geometry,limit,payload,bytes);payload_=std::move(payload);
+        // Only independently owned images share a charge across distinct draws.
+        const auto shared = std::span(shared_images).first(shared_count);
+        if (shared.size_bytes() > limit - bytes) throw std::length_error("Recorded draw byte limit");
+        geometry_ = GeometryRecord::CaptureCpu(geometry, limit - shared.size_bytes(), payload, bytes, shared);
+        payload_ = std::move(payload);
     }
     DrawRecord(const DrawRecord&)=delete;
     DrawRecord&operator=(const DrawRecord&)=delete;
@@ -121,7 +131,7 @@ public:
         }
         backend.DrawRecordedGeometry(state,shader_count_,geometry_);
     }
-    size_t Bytes()const noexcept{return geometry_->Bytes();}
+    size_t Bytes()const noexcept{return geometry_->Bytes() + geometry_->SharedPayloads().size_bytes();}
 };
 inline std::shared_ptr<const DrawRecord> CaptureDraw(const gpu::State&s,const gpu::Assembled&geometry,uint32_t shader_count,
     DrawRecord::Images images={},size_t limit=DrawRecord::DefaultLimit,DrawRecord::TargetStages targets={}){return std::make_shared<const DrawRecord>(s,geometry,shader_count,std::move(images),limit,targets);}

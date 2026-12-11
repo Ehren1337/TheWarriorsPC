@@ -25,6 +25,7 @@ SOFTWARE.
 #include "xbox_vertex_constants.h"
 #include "xbox_shader_hash.h"
 #include "native_geometry/input.h"
+#include "bounded_vertex_constants.h"
 
 #include <atomic>
 #include <cstdarg>
@@ -158,13 +159,26 @@ namespace {
 const char* kNativeMask[16]={"","x","y","xy","z","xz","yz","xyz","w","xw","yw","xyw","zw","xzw","yzw","xyzw"};
 const char* kNativeOutput[]={"","oPos","oD0","oD1","oB0","oB1","oFog","oPts","oT0","oT1","oT2","oT3"};
 
-std::string NativeSrc(const VertexOperand& o,uint16_t regs){
+std::string NativeSrc(const VertexOperand& o, uint16_t regs, const VertexConstantLayout* layout,
+                      unsigned relative_shift) {
     std::string base;
     switch(o.kind){
         case VertexOperandKind::Temporary:base=F("R%u",o.index);break;
         case VertexOperandKind::Position:base="oPos";break;
         case VertexOperandKind::Input:base=(regs>>o.index)&1?F("i.v%u",o.index):(o.index==3?"float4(1,1,1,1)":"float4(0,0,0,1)");break;
-        case VertexOperandKind::Constant:base=o.relative?F("c[clamp(a0 + %u, 0, 191)]",o.index):F("c[%u]",o.index);break;
+        case VertexOperandKind::Constant:
+            // FXC compiles the lower check faster as a select. Bound the
+            // same signed address sum to the full Xbox constant bank.
+            if (!o.relative) {
+                base = F("c[%u]", layout ? layout->Map(o.index) : unsigned(o.index));
+            } else if (relative_shift) {
+                // Keep the original Xbox clamp before translating the tail.
+                base = F("c[(((a0 + %u) < 0 ? 0 : min((a0 + %u), 191))) - %u]",
+                         o.index, o.index, relative_shift);
+            } else {
+                base = F("c[((a0 + %u) < 0 ? 0 : min((a0 + %u), 191))]", o.index, o.index);
+            }
+            break;
     }
     const char* xyzw="xyzw";
     return F("(%s(%s).%c%c%c%c)",o.negate?"-":"",base.c_str(),xyzw[o.lanes[0]],xyzw[o.lanes[1]],xyzw[o.lanes[2]],xyzw[o.lanes[3]]);
@@ -268,11 +282,21 @@ const char* kVsEpilogue = R"(
     VOut o;
     precise float4 p = oPos;
     p.w = magclamp(p.w);
+    // The console rasterizes screen positions with four fractional bits. Its
+    // screen-space offset (0.5 plus a 1/32 rounding bias) relies on that
+    // truncation to put an edge at x = 0 on the first pixel center; D3D12's
+    // finer grid would leave the first column and row uncovered.
+    p.xy = floor(p.xy * 16) / 16;
     precise float4 q;
     // full screen passes drawn half a pixel up-left for the console's integer pixel centers stop half a pixel short
     // of the far edges on D3D12's, which upscaled leaves the last host columns and rows undrawn
     if (abs(p.x - (surf.x - 0.5)) < 1e-3) p.x = surf.x;
     if (abs(p.y - (surf.y - 0.5)) < 1e-3) p.y = surf.y;
+    // an edge the screen origin puts on the first console pixel center covers that whole pixel. Upscaled, the host
+    // columns and rows before it would stay undrawn: start on the first host center, the same place at console size
+    float first = surf.w;
+    if (abs(p.x - 0.5) < 1e-3) p.x = first;
+    if (abs(p.y - 0.5) < 1e-3) p.y = first;
     q.x = p.x * 2 / surf.x - 1;
     q.y = 1 - p.y * 2 / surf.y;
     q.z = p.z * surf.z;
@@ -316,7 +340,8 @@ float4 shadow(Texture2D<float> t, SamplerComparisonState s, float2 uv, float z, 
 
 std::string ShaderHooks::Output() const { return "outc.rgb = saturate(outc.rgb);\n"; }
 
-std::string VertexProgramHlsl(const VertexInstructionReader& program,uint16_t regs,uint64_t decode){
+static std::string EmitVertexProgram(const VertexInstructionReader& program, uint16_t regs, uint64_t decode,
+                                     const VertexConstantLayout* layout = nullptr, unsigned relative_shift = 0) {
     using namespace shader_source;
     std::string s=Common();s+=kVsHelpers;s+=VsInputs(regs,decode);s+=kVsPrologue;
     const size_t count=program.Size();
@@ -324,7 +349,10 @@ std::string VertexProgramHlsl(const VertexInstructionReader& program,uint16_t re
         const VertexInstruction i=program.Read(n);ValidateInstruction(i);
         const uint32_t mac=uint32_t(i.vector),ilu=uint32_t(i.scalar);
         if(mac||ilu){
-            std::string a=NativeSrc(i.a,regs),b=NativeSrc(i.b,regs),c=NativeSrc(i.c,regs);
+            const auto used = UsedVertexOperands(i);
+            const auto a = used.a ? NativeSrc(i.a, regs, layout, relative_shift) : std::string{};
+            const auto b = used.b ? NativeSrc(i.b, regs, layout, relative_shift) : std::string{};
+            const auto c = used.c ? NativeSrc(i.c, regs, layout, relative_shift) : std::string{};
             s+="    {\n";
             if(mac)s+="        precise float4 mr = "+MacExpr(mac,a,b,c)+";\n";
             if(ilu)s+="        precise float4 ir = "+IluExpr(ilu,c)+";\n";
@@ -342,6 +370,25 @@ std::string VertexProgramHlsl(const VertexInstructionReader& program,uint16_t re
     return s+kVsEpilogue;
 }
 
+std::string VertexProgramHlsl(const VertexInstructionReader& program, uint16_t regs, uint64_t decode) {
+    return EmitVertexProgram(program, regs, decode);
+}
+
+std::string BoundedVertexProgramHlsl(const VertexInstructionReader& program, const BoundedVertexConstants& bank,
+                                     uint16_t regs, uint64_t decode, bool canonical) {
+    if (g_shader_hooks || !bank.Matches(program))
+        throw std::invalid_argument("Invalid bounded vertex constant layout");
+    if (canonical) TrimVertexInputSignature(program, regs, decode);
+    const auto& layout = bank.Layout();
+    auto source = EmitVertexProgram(program, regs, decode, &layout, bank.Tail() - layout.Map(bank.Tail()));
+    const std::string declaration = "float4 c[192]";
+    const auto at = source.find(declaration);
+    if (at == source.npos || source.find(declaration, at + declaration.size()) != source.npos)
+        throw std::logic_error("Native constant declaration missing or ambiguous");
+    source.replace(at, declaration.size(), "float4 c[" + std::to_string(layout.Vectors()) + "]");
+    return source;
+}
+
 std::string PackedVertexProgramHlsl(const VertexInstructionReader&program,const VertexConstantLayout&layout,
                                    uint16_t regs,uint64_t decode,bool canonical){
     if(!layout.Packed())return canonical?CanonicalVertexProgramHlsl(program,regs,decode):VertexProgramHlsl(program,regs,decode);
@@ -355,7 +402,7 @@ std::string PackedVertexProgramHlsl(const VertexInstructionReader&program,const 
         size_t Size()const override{return source_.Size();}
         VertexInstruction Read(size_t n)const override{
             auto i=source_.Read(n);
-            // Inactive operands are constructed by the emitter but never read.
+            // Inactive operands can refer outside the packed constant layout.
             for(auto*o:{&i.a,&i.b,&i.c})if(o->kind==VertexOperandKind::Constant){
                 if(layout_.Reads().Contains(o->index))o->index=uint8_t(layout_.Map(o->index));
                 else o->index=0;
@@ -375,42 +422,7 @@ std::string PackedVertexProgramHlsl(const VertexInstructionReader&program,const 
 
 
 uint64_t Hash(const void* p, size_t n, uint64_t h) {
-    // 16 bytes a step through a 64 x 64 -> 128 bit multiply: it runs over textures every frame and keys every draw
-    constexpr uint64_t k0 = 0x9E3779B97F4A7C15ull, k1 = 0xE7037ED1A0B428DBull;
-    auto mix = [](uint64_t a, uint64_t b) {
-#if defined(__SIZEOF_INT128__)
-        unsigned __int128 r = static_cast<unsigned __int128>(a) * b;
-        return uint64_t(r) ^ uint64_t(r >> 64);
-#else
-        // Form the same 128-bit product from four 32-bit products.
-        const uint64_t low = uint64_t(uint32_t(a)) * uint32_t(b);
-        const uint64_t left = (a >> 32) * uint32_t(b);
-        const uint64_t right = uint64_t(uint32_t(a)) * (b >> 32);
-        const uint64_t middle = (low >> 32) + uint32_t(left) + uint32_t(right);
-        const uint64_t high = (a >> 32) * (b >> 32) + (left >> 32) + (right >> 32) + (middle >> 32);
-        return ((middle << 32) | uint32_t(low)) ^ high;
-#endif
-    };
-    const uint8_t* b = static_cast<const uint8_t*>(p);
-    uint64_t seed = h ^ k0;
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        uint64_t x, y;
-        std::memcpy(&x, b + i, 8);
-        std::memcpy(&y, b + i + 8, 8);
-        seed = mix(x ^ k1, y ^ seed);
-    }
-    if (size_t r = n - i) {
-        uint64_t x = 0, y = 0;
-        if (r >= 8) {
-            std::memcpy(&x, b + i, 8);
-            std::memcpy(&y, b + n - 8, 8);
-        } else {
-            std::memcpy(&x, b + i, r);
-        }
-        seed = mix(x ^ k1, y ^ seed ^ r);
-    }
-    return mix(seed ^ k0, uint64_t(n) ^ k1);
+    return shader_hash_detail::HashBytes(p, n, h);
 }
 
 namespace {

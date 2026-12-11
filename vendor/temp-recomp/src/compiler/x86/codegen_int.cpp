@@ -464,6 +464,15 @@ bool CodeGen::EmitInteger(uint32_t va, const ZydisDecodedInstruction& in, const 
             Line("\t{ uint32_t f = X86_MEM32(ctx.esp); ctx.esp += 4; cf = f & 1; pf = (f >> 2) & 1; zf = (f >> 6) & 1; sf = (f >> 7) & 1; "
                  "ctx.df = (f >> 10) & 1; of = (f >> 11) & 1; ctx.xflags = f & 0x240000u; }");
             return true;
+        // 66 9C / 66 9D: the low word of PUSHFD's image; AC and ID are above it and stay as they are
+        case ZYDIS_MNEMONIC_PUSHF:
+            Line("\t{ uint16_t v = uint16_t(cf | 2u | pf << 2 | zf << 6 | sf << 7 | 0x200u | ctx.df << 10 | of << 11); "
+                 "ctx.esp -= 2; X86_MEM16(ctx.esp) = v; }");
+            return true;
+        case ZYDIS_MNEMONIC_POPF:
+            Line("\t{ uint32_t f = X86_MEM16(ctx.esp); ctx.esp += 2; cf = f & 1; pf = (f >> 2) & 1; zf = (f >> 6) & 1; sf = (f >> 7) & 1; "
+                 "ctx.df = (f >> 10) & 1; of = (f >> 11) & 1; }");
+            return true;
         case ZYDIS_MNEMONIC_LEAVE:
             Line("\tctx.esp = ctx.ebp; ctx.ebp = X86_MEM32(ctx.esp); ctx.esp += 4;");
             return true;
@@ -569,6 +578,14 @@ bool CodeGen::EmitString(uint32_t va, const ZydisDecodedInstruction& in, const Z
                              T.c_str(), T.c_str(), w * 8 - 1, w * 8 - 1);
     std::string s;
     if (!std::strcmp(kind, "movs")) {
+        if (rep && w == 1) {
+            Line("#ifdef TEMP_RECOMP_PROFILE_REP_MOVSB");
+            Line(F("\ttemp_recomp::ObserveRepMovsb(ctx, base, 0x%Xu);", va));
+            Line("#else");
+            Line("\tx86_rep_movs(ctx, base, 1);");
+            Line("#endif");
+            return true;
+        }
         if (rep) s = F("x86_rep_movs(ctx, base, %u);", w);
         else s = F("%s %s(ctx.edi) = %s(ctx.esi); ctx.esi += d; ctx.edi += d;", step.c_str(), M.c_str(), M.c_str());
     } else if (!std::strcmp(kind, "stos")) {

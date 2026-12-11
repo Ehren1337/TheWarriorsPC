@@ -1,7 +1,7 @@
 #pragma once
 
 // Carries forward the exact snapshot transfer from the bundled XboxXBERecomp
-// integration under MIT. See vendor/xbox-xbe-recomp/LICENSE for its notice.
+// integration under MIT. See vendor/licenses/XboxXBERecomp/LICENSE for its notice.
 #include "d3d12_readback_mapping.h"
 #include "d3d12_texture_transfer.h"
 #include "target_snapshot.h"

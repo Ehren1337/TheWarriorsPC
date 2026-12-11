@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-// Extracted from vendor/xbox-xbe-recomp/runtime/gpu/geometry_resource.h.
+// Extracted from XboxXBERecomp runtime/gpu/geometry_resource.h.
 // The existing license terms for this implementation carry forward.
 namespace temp_recomp {
 

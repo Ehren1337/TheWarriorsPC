@@ -2,6 +2,7 @@
 // native swap sequence. Hold serialization through the original cursor publish
 // and epilogue; never retain a source pointer or create another image buffer.
 #pragma once
+#include "../../../runtime/guest_cpu_gate.h"
 #include <cstdint>
 #include <mutex>
 namespace d3d {
@@ -11,6 +12,6 @@ public:
     NativePresentationSetup(const NativePresentationSetup&)=delete;
     NativePresentationSetup& operator=(const NativePresentationSetup&)=delete;
 private:
-    std::unique_lock<std::recursive_mutex> lock_;
+    std::unique_lock<temp_recomp::GuestRecursiveMutex> lock_;
 };
 } // namespace d3d

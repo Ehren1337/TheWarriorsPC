@@ -28,7 +28,7 @@ KERNEL_DATA(156, KeTickCount, 4);
 KERNEL_DATA(164, LaunchDataPage, 4);
 KERNEL_DATA(322, XboxHardwareInfo, 8);
 KERNEL_DATA(324, XboxKrnlVersion, 8);
-KERNEL_DATA(326, XeImageFileName, 8 + 64);
+KERNEL_DATA(326, XeImageFileName, 8 + kImageFileNameBytes);
 KERNEL_DATA(41, HalDiskModelNumber, 8 + 48);
 KERNEL_DATA(42, HalDiskSerialNumber, 8 + 32);
 KERNEL_DATA(40, HalDiskCachePartitionCount, 4);
@@ -73,7 +73,9 @@ void PutSystemTime(uint32_t va, uint64_t t) {
 }
 
 std::mutex system_time_publication;
-std::chrono::steady_clock::time_point tick_start;
+int64_t tick_start = 0;  // steady guest time, so a paused title's tick count stands still too
+std::mutex clock_worker_lifecycle;
+std::jthread clock_worker;
 
 void PublishSystemTime() {
     std::lock_guard lock(system_time_publication);
@@ -89,7 +91,8 @@ uint64_t InterruptTime() {
 uint32_t g_tick_count_va = 0;
 uint32_t g_launch_data_page_va = 0;
 
-void InitializeKernelData() {
+void InitializeKernelData(std::string_view image_path) {
+    StopKernelClock();
     g_tick_count_va = DataAddress(156);
     g_launch_data_page_va = DataAddress(164);
     W32(DataAddress(164), 0);
@@ -102,7 +105,10 @@ void InitializeKernelData() {
     W16(ver + 2, 0);
     W16(ver + 4, 5838);
     W16(ver + 6, 1);
-    PutAnsi(DataAddress(326), "\\Device\\CdRom0\\default.xbe");
+    // XAPI's startup maps D: to the folder of the image it was started from.
+    const std::string image_file = std::string(kImageDevice) + "\\" +
+                                   std::string(image_path.substr(0, kImageFileNameBytes - sizeof(kImageDevice) - 1));
+    PutAnsi(DataAddress(326), image_file.c_str());
     PutAnsi(DataAddress(41), "RECOMP HARD DISK");
     PutAnsi(DataAddress(42), "0000000000000000");
     W32(DataAddress(40), 3);
@@ -113,7 +119,7 @@ void InitializeKernelData() {
     W32(queue + 4, queue);
     G<uint8_t>(DataAddress(89)) = 1;
     W32(DataAddress(157), 10000);  // 1 ms in 100 ns units
-    tick_start = std::chrono::steady_clock::now();
+    tick_start = temp_recomp::HostGuestClock::Now();
     InterruptTime(); // Establish the uptime epoch even for call-only consumers.
 }
 
@@ -125,24 +131,31 @@ void InitializeKernelPublicKey(bool retail_image) {
 }
 
 void StartKernelClock(KernelClockImports imports) {
-    if (!imports.tick_count && !imports.interrupt_time && !imports.system_time) return;
+    std::lock_guard lock(clock_worker_lifecycle);
+    // Replacing a jthread requests stop and joins its previous worker.
+    clock_worker = std::jthread{};
+    if (temp_recomp::ShutdownRequested() ||
+        (!imports.tick_count && !imports.interrupt_time && !imports.system_time)) return;
 
     const auto publish = [imports, start = tick_start] {
         if (imports.tick_count) {
-            const auto elapsed = std::chrono::steady_clock::now() - start;
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed);
-            W32(kdata_KeTickCount, uint32_t(ms.count()));
+            W32(kdata_KeTickCount, uint32_t((temp_recomp::HostGuestClock::Now() - start) / 1000000));
         }
         if (imports.interrupt_time) PutSystemTime(kdata_KeInterruptTime, InterruptTime());
         if (imports.system_time) PublishSystemTime();
     };
     publish();
-    std::thread([publish] {
-        for (;;) {
+    clock_worker = std::jthread([publish](std::stop_token stop) {
+        while (!stop.stop_requested()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            publish();
+            if (!stop.stop_requested()) publish();
         }
-    }).detach();
+    });
+}
+
+void StopKernelClock() {
+    std::lock_guard lock(clock_worker_lifecycle);
+    clock_worker = std::jthread{};
 }
 
 void InitKernelData() {

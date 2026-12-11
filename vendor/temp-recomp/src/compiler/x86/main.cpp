@@ -17,6 +17,7 @@
 #include "linked_pool_recognition.h"
 #include "stream_integer_read.h"
 #include "semaphore_callback_binding.h"
+#include "../xbe_file.h"
 
 namespace fs = std::filesystem;
 
@@ -56,6 +57,7 @@ static bool ParseExit(const toml::node* n, Hook::Exit& e) {
 //   [[function]] at, end  an entry decoded no further than end (exclusive); it also stops other walks
 //   [[switch]] at, targets  the targets of an indirect jmp, replacing table detection
 //   [xbe] xdk = build  includes <--xdk folder>/<build>/layout.toml
+//   [xbe] xdk_library = "ltcg"  adds <build>/ltcg/layout.toml for a reviewed D3D8LTCG image
 //   [abi] name = ["esi", "stack", ...]  where a [symbols] function takes each API argument when the image does not
 //     use the convention the host declares: a register, or "stack" for the next stack slot, which the callee pops
 static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_dir) {
@@ -79,6 +81,16 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             return false;
         }
         if (!LoadConfig(layout, cfg, xdk_dir)) return false;
+        if (auto library = t["xbe"]["xdk_library"]) {
+            const auto name = library.value<std::string>().value_or("");
+            layout = layout.parent_path() / name / "layout.toml";
+            if (name != "ltcg" || !fs::exists(layout)) {
+                std::fprintf(stderr, "%s: [xbe] xdk_library = \"%s\" is not supported for xdk %lld\n",
+                             path.string().c_str(), name.c_str(), (long long)*v);
+                return false;
+            }
+            if (!LoadConfig(layout, cfg, xdk_dir)) return false;
+        }
     }
     auto includes = t["includes"].as_array();
     if (includes)
@@ -99,6 +111,7 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
     if (auto v = t["xbe"]["native_preparation_scopes"].value<bool>()) cfg.native_preparation_scopes = *v;
     if (auto v = t["xbe"]["native_local_x87"].value<bool>()) cfg.native_local_x87 = *v;
     if (auto v = t["xbe"]["native_x87_arithmetic"].value<bool>()) cfg.native_x87_arithmetic = *v;
+    if (auto v = t["xbe"]["native_x87_float_copies"].value<bool>()) cfg.native_x87_float_copies = *v;
     if (auto v = t["xbe"]["gap_fill"].value<bool>()) cfg.gap_fill = *v;
     if (auto v = t["xbe"]["pointer_seeds"].value<bool>()) cfg.pointer_seeds = *v;
     if (auto a = t["xbe"]["code_sections"].as_array())
@@ -133,8 +146,10 @@ static bool LoadConfig(const fs::path& path, Config& cfg, const fs::path& xdk_di
             std::vector<std::string> locs;
             for (auto& x : *a) {
                 std::string s = x.value<std::string>().value_or("");
-                static const std::set<std::string> known{"stack", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "unused"};
-                if (!known.count(s)) return fail("\"" + s + "\" is not stack, eax, ebx, ecx, edx, esi, edi, ebp or unused");
+                static const std::set<std::string> known{"stack", "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "unused",
+                                                         "viewport"};
+                if (!known.count(s))
+                    return fail("\"" + s + "\" is not stack, eax, ebx, ecx, edx, esi, edi, ebp, unused or viewport");
                 if (s != "stack" && s != "unused" && std::count(locs.begin(), locs.end(), s)) return fail(s + " holds two arguments");
                 locs.push_back(s);
             }
@@ -249,15 +264,9 @@ int main(int argc, char** argv) {
     fs::path xbe_path = args.size() > 1 ? fs::path(args[1]) : root / cfg.xbe_path;
     fs::path out_dir = args.size() > 2 ? fs::path(args[2]) : root / cfg.out_dir;
 
-    std::ifstream f(xbe_path, std::ios::binary);
-    if (!f) {
-        std::fprintf(stderr, "cannot open %s\n", xbe_path.string().c_str());
-        return 1;
-    }
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), {});
     xbe::Image img;
     std::string err;
-    if (!img.Parse(std::move(data), err)) {
+    if (!xbe::LoadFile(xbe_path, img, err)) {
         std::fprintf(stderr, "%s: %s\n", xbe_path.string().c_str(), err.c_str());
         return 1;
     }
@@ -324,12 +333,13 @@ int main(int argc, char** argv) {
         const auto waits = temp_recomp::FindMovieWaitCandidates(an);
         std::ofstream report(movie_wait_report, std::ios::binary);
         report << "retry,predicate,clock_compare,service_call,service,idle_store,"
-                  "acquire_callback,release_callback,audio_pump,audio_guard,update_clock\n" << std::hex;
+                  "acquire_callback,release_callback,audio_pump,audio_guard,update_clock,audio_ring_callback\n" << std::hex;
         for (const auto& wait : waits)
             report << wait.retry << ',' << wait.predicate << ',' << wait.clock_compare << ','
                    << wait.service_call << ',' << wait.service << ',' << wait.idle_store << ','
                    << wait.acquire_callback << ',' << wait.release_callback << ','
-                   << wait.audio_pump << ',' << wait.audio_guard << ',' << wait.update_clock << '\n';
+                   << wait.audio_pump << ',' << wait.audio_guard << ',' << wait.update_clock << ','
+                   << (wait.audio_ring ? wait.audio_ring->entry : 0) << '\n';
         report.close();
         std::fprintf(stderr,"native movie wait candidates: %zu\n",waits.size());
         return report ? 0 : 1;

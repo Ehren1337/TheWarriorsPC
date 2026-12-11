@@ -7,11 +7,6 @@
 #include <cstring>
 
 namespace temp_recomp {
-inline bool TextureUploadLayoutsEnabled(const char*value){
-    if(!value||!std::strcmp(value,"1"))return true;
-    if(!std::strcmp(value,"0"))return false;
-    throw std::invalid_argument("TEMP_RECOMP_TEXTURE_UPLOAD_LAYOUTS must be0or1");
-}
 // A bounded, synchronous plan; no persistent cache or resource ownership.
 struct TextureUploadLayout {
     static constexpr unsigned MaxSubresources=90;

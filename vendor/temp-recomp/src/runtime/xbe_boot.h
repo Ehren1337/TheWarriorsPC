@@ -1,4 +1,4 @@
-// Adapted from the project's XboxXBERecomp boot implementation. See vendor/xbox-xbe-recomp/LICENSE.
+// Adapted from the project's XboxXBERecomp boot implementation. See vendor/licenses/XboxXBERecomp/LICENSE.
 #pragma once
 
 #include "xbe_kernel_imports.h"
@@ -33,6 +33,7 @@ struct XbeBootHost {
     bool (*initialize_memory)(void*);
     void (*describe_image)(void*, const xbe::RuntimeImage&);
     std::span<uint8_t> (*reserve_image)(void*, uint32_t base, uint32_t bytes);
+    // The reserved import words are held by the boot session through binding.
     void (*publish_image)(void*, const xbe::RuntimeImage&, size_t raw_bytes, size_t retained_bytes);
     void (*initialize_kernel)(void*);
     KernelImportBinding (*resolve_import)(void*, uint32_t ordinal);
@@ -50,6 +51,8 @@ public:
 
     XbeBootResult Start(std::vector<uint8_t> bytes, uint32_t expected_entry, const XbeBootHost& host, void* context,
                         const xbe::RuntimeImage** active_image = nullptr);
+    XbeBootResult StartOwned(XbeImageBytes bytes, uint32_t expected_entry, const XbeBootHost& host, void* context,
+                            const xbe::RuntimeImage** active_image = nullptr);
 
 private:
     xbe::RuntimeImage image_;

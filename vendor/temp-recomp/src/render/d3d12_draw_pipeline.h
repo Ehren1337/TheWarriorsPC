@@ -105,7 +105,14 @@ inline void RecordD3D12DrawDynamic(Bindings& bindings, CommandList* list,
     if (fields.stencil_reference) bindings.Stencil(list, state.stencil_reference & 255);
 }
 
+// The signed operations run on a float copy of the target (D3D12Backend::EnterSignedBlend), with the fragment's
+// bytes read as two's complement by the pixel shader and both factors ONE: the console ignores them.
+inline bool SignedBlendOp(uint32_t v) {
+    return v == uint32_t(gpu::BlendOperation::AddSigned) || v == uint32_t(gpu::BlendOperation::ReverseSubtractSigned);
+}
 inline D3D12_BLEND_OP NativeBlendOp(uint32_t v) {
+    if (v == uint32_t(gpu::BlendOperation::AddSigned)) return D3D12_BLEND_OP_ADD;
+    if (v == uint32_t(gpu::BlendOperation::ReverseSubtractSigned)) return D3D12_BLEND_OP_REV_SUBTRACT;
     return v <= uint32_t(gpu::BlendOperation::Max) ? D3D12_BLEND_OP(v+1) : D3D12_BLEND_OP_ADD;
 }
 inline D3D12_COMPARISON_FUNC NativeCompare(uint32_t v) {
@@ -161,6 +168,7 @@ inline void FillD3D12DrawPipeline(const D3D12DrawPipelineKey& k, ID3D12RootSigna
     b.SrcBlendAlpha = NativeBlend(k.src, true);
     b.DestBlendAlpha = NativeBlend(k.dst, true);
     b.BlendOpAlpha = NativeBlendOp(k.op);
+    if (SignedBlendOp(k.op)) b.SrcBlend = b.DestBlend = b.SrcBlendAlpha = b.DestBlendAlpha = D3D12_BLEND_ONE;
     b.RenderTargetWriteMask = UINT8(k.wmask);
     d.SampleMask = UINT_MAX;
     d.RasterizerState.FillMode = k.fill == uint32_t(gpu::FillMode::Wireframe) ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;

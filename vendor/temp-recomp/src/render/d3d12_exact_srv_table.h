@@ -2,8 +2,10 @@
 
 #include "d3d12_srv_table.h"
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 
 namespace temp_recomp {
@@ -37,24 +39,48 @@ class D3D12ExactSrvTable {
         }
     };
 
-    static constexpr size_t Capacity = 4;
-    std::array<Entry, Capacity> entries_{};
-    std::array<uint8_t, Capacity> recent_{0, 1, 2, 3};
-    size_t count_ = 0;
+    struct Set {
+        std::array<Entry, 4> entries{};
+        std::array<uint8_t, 4> recent{0, 1, 2, 3};
+        size_t count = 0;
 
-    void Touch(size_t index) noexcept {
-        const auto entry = recent_[index];
-        for (; index != 0; --index) recent_[index] = recent_[index-1];
-        recent_[0] = entry;
+        void Touch(size_t index) noexcept {
+            const auto entry = recent[index];
+            for (; index != 0; --index) recent[index] = recent[index - 1];
+            recent[0] = entry;
+        }
+
+        void Invalidate() {
+            for (size_t i = 0; i < count; ++i)
+                for (auto& resource : entries[i].resources) resource.Reset();
+            count = 0;
+            recent = {0, 1, 2, 3};
+        }
+    };
+
+    using History = std::array<Set, 64>;
+    Set recent_;
+    std::unique_ptr<History> history_;
+    const Entry* last_ = nullptr;
+
+    static size_t HashSet(ID3D12Resource* const* resources) noexcept {
+        // Aligned pointers have little entropy in their low bits. Rotate the
+        // four stages independently and fold the high bits down to the index.
+        const auto address = [&](unsigned i) { return uint64_t(reinterpret_cast<uintptr_t>(resources[i])); };
+        const auto key = address(0) ^ std::rotl(address(1), 13) ^
+            std::rotl(address(2), 29) ^ std::rotl(address(3), 47);
+        return ((key >> 4) ^ (key >> 13) ^ (key >> 23)) & (std::tuple_size_v<History> - 1);
     }
 
 public:
+    explicit D3D12ExactSrvTable(bool indexed = false)
+        : history_(indexed ? std::make_unique<History>() : nullptr) {}
+
     void Invalidate() {
-        for (size_t i = 0; i < count_; ++i) {
-            for (auto& resource : entries_[i].resources) resource.Reset();
-        }
-        count_ = 0;
-        recent_ = {0, 1, 2, 3};
+        last_ = nullptr;
+        if (history_) {
+            for (auto& set : *history_) set.Invalidate();
+        } else recent_.Invalidate();
     }
 
     template<class Create>
@@ -62,10 +88,14 @@ public:
                                       D3D12SrvSource* const* owners,
                                       const D3D12_SHADER_RESOURCE_VIEW_DESC* views, Create create) {
         if (!resources || !owners || !views) throw std::invalid_argument("Missing exact SRV table inputs");
-        for (size_t i = 0; i < count_; ++i) {
-            const auto& entry = entries_[recent_[i]];
+        if (last_ && last_->Matches(resources, owners, views)) return {last_->slot, true};
+        auto& set = history_ ? (*history_)[HashSet(resources)] : recent_;
+        for (size_t i = 0; i < set.count; ++i) {
+            const auto& entry = set.entries[set.recent[i]];
+            if (&entry == last_) continue;
             if (entry.Matches(resources, owners, views)) {
-                if (i) Touch(i);
+                if (i) set.Touch(i);
+                if (history_) last_ = &entry;
                 return {entry.slot, true};
             }
         }
@@ -74,9 +104,12 @@ public:
         // Choose the replacement after creation so the entry belongs to
         // the heap whose native slot was actually published.
         const auto created = create();
-        const size_t index = count_ < Capacity ? count_++ : Capacity - 1;
-        entries_[recent_[index]].Store(resources, owners, views, created.slot);
-        Touch(index);
+        const auto capacity = set.entries.size();
+        const auto index = set.count < capacity ? set.count++ : capacity - 1;
+        auto& entry = set.entries[set.recent[index]];
+        entry.Store(resources, owners, views, created.slot);
+        set.Touch(index);
+        if (history_) last_ = &entry;
         return created;
     }
 };

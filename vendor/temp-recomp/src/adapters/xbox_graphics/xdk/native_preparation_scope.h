@@ -1,5 +1,6 @@
 // Compiler-emitted native scope;original arithmetic remains in generated code.
 #pragma once
+#include "../../../runtime/guest_cpu_gate.h"
 #include "cpu/x86_ops.h"
 #include "kernel/memory_lease.h"
 #include "native_preparation_transaction.h"
@@ -7,7 +8,7 @@
 #include <optional>
 #include <atomic>
 namespace d3d {
-std::recursive_mutex&Lock();
+temp_recomp::GuestRecursiveMutex&Lock();
 extern std::atomic<bool> g_native_preparations_enabled;
 inline bool NativePreparationsEnabled()noexcept{return g_native_preparations_enabled.load(std::memory_order_relaxed);}
 void CheckNativePreparationConfiguration();
@@ -24,9 +25,9 @@ struct NativePreparationHost {
 };
 class NativePreparationScope {
     struct State {
-        std::unique_lock<std::recursive_mutex>graphics;mem::BackingLease backing;NativePreparationHost host;
+        std::unique_lock<temp_recomp::GuestRecursiveMutex>graphics;mem::BackingLease backing;NativePreparationHost host;
         temp_recomp::NativePreparationTransaction transaction;const temp_recomp::NativePreparationRegion&region;int exceptions;
-        State(const X86Context&ctx,uint8_t*base,const temp_recomp::NativePreparationRegion&r,std::unique_lock<std::recursive_mutex>&&owner):graphics(std::move(owner)),backing(),host{base,backing},transaction(ctx,r,host),region(r),exceptions(std::uncaught_exceptions()){}
+        State(const X86Context&ctx,uint8_t*base,const temp_recomp::NativePreparationRegion&r,std::unique_lock<temp_recomp::GuestRecursiveMutex>&&owner):graphics(std::move(owner)),backing(),host{base,backing},transaction(ctx,r,host),region(r),exceptions(std::uncaught_exceptions()){}
     };
     std::optional<State>state_;
     static thread_local NativePreparationScope*current_;

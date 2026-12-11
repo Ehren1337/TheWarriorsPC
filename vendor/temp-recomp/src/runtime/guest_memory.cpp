@@ -644,6 +644,44 @@ static bool PrivateAccessAllowed(uint32_t address, uint32_t bytes, bool write) {
     return true;
 }
 
+bool BackingLease::PrivatePagesHaveDefaultProtection() const noexcept {
+    return Held() && g_base && g_private_page_overrides.Empty();
+}
+
+bool BackingLease::AllowsCommittedPrivate(uint32_t address, uint32_t bytes, bool write) const {
+    static_assert(kUserHigh <= kContiguousBase);
+    static_assert(kStackBase >= kContiguousBase + kPhysicalSize &&
+                  uint64_t(kStackBase) + kStackSize <= kWriteCombineBase);
+    if (!Held() || !g_base || !bytes) return false;
+
+    const uint64_t end = uint64_t(address) + bytes;
+    const bool user = address >= kUserLow && end <= kUserHigh;
+    const bool stack = address >= kStackBase && end <= uint64_t(kStackBase) + kStackSize;
+    if (!user && !stack) return false;
+
+    // Private ranges cannot contain either physical alias. Check only their
+    // committed pages under the same lease as the permission query.
+    const size_t first = address / kPage;
+    const size_t last = (end - 1) / kPage;
+    const bool committed = first == last ? g_committed.Test(first) :
+        g_committed.Contains(first, last - first + 1);
+    return committed && PrivateAccessAllowed(address, bytes, write);
+}
+
+bool BackingLease::AllowsStackConversion(const uint8_t* base, uint32_t frame, uint32_t sp, uint32_t arguments) const {
+    if (!Held() || !base || g_base != base || g_mapping_generation == UINT64_MAX || frame >= sp) return false;
+    const uint64_t end = uint64_t(sp) + arguments;
+    if (end > (uint64_t{1} << 32) || end - frame > UINT32_MAX) return false;
+    const auto bytes = uint32_t(end - frame);
+    if (g_private_page_overrides.Empty()) return Contains(frame, bytes);
+    // The scratch already requires write access on this page. When the
+    // arguments cross a page boundary, preserve their weaker read requirement.
+    if (arguments && frame / kPage == (end - 1) / kPage)
+        return AllowsCommittedPrivate(frame, bytes, true);
+    return AllowsCommittedPrivate(frame, sp - frame, true) &&
+        (!arguments || AllowsCommittedPrivate(sp, arguments, false));
+}
+
 bool BackingLease::AllowsManagedPrivate(uint32_t address, uint32_t bytes, bool write) const {
     return Held() && IsManagedPrivateRange(address, bytes) && Contains(address, bytes) &&
            PrivateAccessAllowed(address, bytes, write);
@@ -745,6 +783,15 @@ static bool ApplyPrivateProtection(uint32_t address, uint32_t bytes,
     return true;
 }
 #endif
+
+bool BackingLease::AllowsPhysicalWrite(uint32_t address, uint32_t bytes) const noexcept {
+    if (!PhysicalMappingToken(address, bytes)) return false;
+#ifdef _WIN32
+    return MappedWriteAllowed(address, bytes);
+#else
+    return true;
+#endif
+}
 
 bool ProtectManagedPrivate(uint32_t address, uint32_t bytes, PrivatePageProtection protection) {
 #ifdef _WIN32

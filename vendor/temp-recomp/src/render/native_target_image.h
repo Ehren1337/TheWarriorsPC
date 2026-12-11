@@ -37,7 +37,7 @@ public:
 inline const gpu::ImageReader* TargetImageSource(){static const TargetImageReader reader;return &reader;}
 inline bool ValidTargetImageDescription(const gpu::ImageDescription&d){
     return d.width&&d.height&&d.width<16384&&d.height<16384&&d.depth==1&&d.levels&&d.levels<=15&&
-        !(d.flags&~uint8_t(gpu::ImageRectCoordinates))&&d.shadow<=gpu::kF24ShadowDepth&&
+        !(d.flags&~uint8_t(gpu::ImageRectCoordinates|gpu::ImageOpaqueAlpha))&&d.shadow<=gpu::kF24ShadowDepth&&
         (d.shadow!=gpu::kF24ShadowDepth||d.format==gpu::ImageFormat::R32Float)&&
         (d.format==gpu::ImageFormat::Bgra8||((d.format==gpu::ImageFormat::R32Float||d.format==gpu::ImageFormat::R16Unorm)&&d.shadow));
 }

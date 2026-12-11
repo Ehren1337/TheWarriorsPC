@@ -14,7 +14,9 @@ namespace temp_recomp {
 // Lazy, bounded query storage. Occlusion scopes are split at actual command
 // list submissions, so Begin/End never cross a D3D12 command-list boundary.
 class D3D12VisibilityReports {
-    static constexpr unsigned kReports=128,kSegments=256;
+    static constexpr unsigned kReports=gpu::kVisibilityReportCapacity,kSegments=2*kReports;
+    static_assert(std::has_single_bit(kReports));
+    static constexpr uint64_t kReadbackBytes = 2 * kSegments * sizeof(uint64_t);
     template<unsigned Capacity>
     class OccupiedSlots {
         static_assert(Capacity % 64 == 0);
@@ -48,14 +50,15 @@ class D3D12VisibilityReports {
     mutable std::mutex mutex_;
     std::atomic<bool> initialized_{false};
     struct Report {
-        uint64_t id = 0, samples = 0, timestamp = 0, last_fence = 0;
+        uint64_t id = 0, timestamp = 0, last_fence = 0;
+        double samples = 0;  // console pixels
         // An open segment is pending submission even before its resolve is recorded.
         uint16_t pending = 0, unsubmitted = 0;
         bool ended = false, discard = false, delivery = false;
     };
     static_assert(kSegments <= UINT16_MAX);
     // The report cannot be released while any of its segments are pending.
-    struct Segment {uint64_t fence=0;unsigned report_slot=kReports;bool resolved=false,final=false;};
+    struct Segment {uint64_t fence=0;unsigned report_slot=kReports;bool closed=false,final=false;double guest_per_sample=1;};
     std::array<Report,kReports> reports_{};
     std::array<Segment,kSegments> segments_{};
     OccupiedSlots<kReports> live_reports_;
@@ -65,17 +68,27 @@ class D3D12VisibilityReports {
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> counts_,times_;
     Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
     const uint64_t* mapped_=nullptr;
-    uint64_t serial_=0,active_=0,frequency_=0;
-    unsigned open_=kSegments;
+    uint64_t serial_=0,frequency_=0;
+    double guest_per_sample_=1;
+    uint64_t collected_fence_ = 0;
+    bool collection_changed_ = false;
+    // Begin selects a slot under the mutex. Guest-visible handles still use
+    // the full serial, so recycling a slot cannot revive a stale handle.
+    unsigned active_slot_=kReports,open_=kSegments;
     struct CaptureObservation {uint64_t id=0;std::shared_ptr<gpu::VisibilityResultState>value;};
     // Allocated for diagnostics only. Normal queries allocate no observers.
     std::unique_ptr<std::array<CaptureObservation,kReports>>capture_;
     unsigned ReportSlot(uint64_t id) const {
-        const auto index = live_reports_.Find([&](unsigned slot) { return reports_[slot].id == id; });
-        if (index == kReports) throw std::invalid_argument("Stale/unknown native visibility report");
+        const unsigned index = unsigned(id % kReports);
+        if (!id || reports_[index].id != id)
+            throw std::invalid_argument("Stale/unknown native visibility report");
         return index;
     }
     Report& Find(uint64_t id) { return reports_[ReportSlot(id)]; }
+    // Console pixels. What was seen at all stays seen.
+    static uint32_t Count(const Report& report) {
+        return report.samples > 0 ? uint32_t((std::max)(uint64_t(1), uint64_t(report.samples + .5))) : 0;
+    }
     void ReleaseReport(unsigned index) {
         reports_[index] = {};
         live_reports_.Remove(index);
@@ -84,40 +97,64 @@ class D3D12VisibilityReports {
         if(open_==kSegments)throw std::logic_error("Visibility segment was not opened");
         const unsigned index=open_;auto&s=segments_[index];
         cl->EndQuery(counts_.Get(),D3D12_QUERY_TYPE_OCCLUSION,index);
-        cl->ResolveQueryData(counts_.Get(),D3D12_QUERY_TYPE_OCCLUSION,index,1,readback_.Get(),index*16);
-        if(final){
-            cl->EndQuery(times_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
-            cl->ResolveQueryData(times_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index,1,readback_.Get(),index*16+8);
-        }
-        s.resolved=true;s.final=final;open_=kSegments;
+        if(final)cl->EndQuery(times_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,index);
+        s.closed=true;s.final=final;open_=kSegments;
         awaiting_submission_.Add(index);
+    }
+
+    void ResolvePending(ID3D12GraphicsCommandList* cl, ID3D12QueryHeap* heap,
+                        D3D12_QUERY_TYPE type, bool timestamps) {
+        unsigned first = 0, end = 0;
+        const uint64_t plane = timestamps ? kSegments : 0;
+        const auto emit = [&] {
+            if (first != end)
+                cl->ResolveQueryData(heap, type, first, end - first, readback_.Get(),
+                                     (plane + first) * sizeof(uint64_t));
+        };
+        awaiting_submission_.ForEach([&](unsigned index) {
+            if (timestamps && !segments_[index].final) return;
+            if (index != end) {
+                emit();
+                first = index;
+            }
+            end = index + 1;
+        });
+        emit();
     }
 public:
     ~D3D12VisibilityReports(){if(mapped_)readback_->Unmap(0,nullptr);}
-    bool Active()const{std::lock_guard lock(mutex_);return active_!=0;}
-    uint64_t ActiveIdentity()const{std::lock_guard lock(mutex_);return active_;}
+    bool Active()const{std::lock_guard lock(mutex_);return active_slot_!=kReports;}
+    // Host pixels a console pixel covers at this render scale: titles compare the counts with the console's.
+    // Holds for segments opened from now on.
+    void SetRenderScale(float scale){std::lock_guard lock(mutex_);guest_per_sample_=1/(double(scale)*scale);}
+    uint64_t ActiveIdentity()const{
+        std::lock_guard lock(mutex_);
+        return active_slot_==kReports ? 0 : reports_[active_slot_].id;
+    }
     // Call after a real full Flush. The newly reopened active segment has no
     // draws yet;the accumulated prefix is copied without ending/resetting it.
     std::pair<gpu::VisibilityReport,uint32_t>CaptureBoundary(uint64_t completed){
-        std::lock_guard lock(mutex_);CollectLocked(completed);if(!active_)return {};
-        const auto slot = ReportSlot(active_);
+        std::lock_guard lock(mutex_);CollectLocked(completed);if(active_slot_==kReports)return {};
+        const auto slot = active_slot_;
         const auto incomplete = live_segments_.Find([&](unsigned index) {
             const auto& segment = segments_[index];
-            return segment.report_slot == slot && segment.resolved && (!segment.fence || segment.fence > completed);
+            return segment.report_slot == slot && segment.closed && (!segment.fence || segment.fence > completed);
         });
         if (incomplete != kSegments) throw std::logic_error("Capture boundary has incomplete query segments");
-        return {{active_},uint32_t(reports_[slot].samples)};
+        return {{reports_[slot].id},Count(reports_[slot])};
     }
     // Verification draws must never enter a live game's unfinished counter.
     // Keep its report and accumulated samples;only its current GPU segment ends.
     gpu::VisibilityReport SuspendCapture(ID3D12GraphicsCommandList*cl){
-        std::lock_guard lock(mutex_);if(!active_)return {};
-        if(open_!=kSegments)CloseSegment(cl,false);gpu::VisibilityReport saved{active_};active_=0;return saved;
+        std::lock_guard lock(mutex_);if(active_slot_==kReports)return {};
+        if(open_!=kSegments)CloseSegment(cl,false);
+        gpu::VisibilityReport saved{reports_[active_slot_].id};active_slot_=kReports;return saved;
     }
     template<class Wait>void ResumeCapture(gpu::VisibilityReport saved,ID3D12GraphicsCommandList*cl,uint64_t completed,Wait&&wait){
-        std::unique_lock lock(mutex_);if(!saved.value||active_||open_!=kSegments)throw std::logic_error("Invalid suspended capture counter");
-        auto&r=Find(saved.value);if(r.ended||r.discard||r.delivery)throw std::logic_error("Suspended capture counter ownership changed");
-        active_=saved.value;
+        std::unique_lock lock(mutex_);if(!saved.value||active_slot_!=kReports||open_!=kSegments)throw std::logic_error("Invalid suspended capture counter");
+        const auto slot=ReportSlot(saved.value);
+        const auto& r=reports_[slot];if(r.ended||r.discard||r.delivery)throw std::logic_error("Suspended capture counter ownership changed");
+        active_slot_=slot;
         CollectLocked(completed);
         OpenSegmentLocked(cl,wait,lock);
     }
@@ -127,7 +164,12 @@ public:
         std::lock_guard lock(mutex_);auto&r=Find(report.value);
         if(!capture_||!r.ended||!value||!value->Pending())throw std::invalid_argument("Invalid visibility capture observation");
         for(const auto&entry:*capture_)if(entry.id==report.value)throw std::invalid_argument("Duplicate visibility capture observer");
-        for(auto&entry:*capture_)if(!entry.id){entry={report.value,std::move(value)};return;}
+        for (auto& entry : *capture_) if (!entry.id) {
+            entry = {report.value, std::move(value)};
+            // This report may already be complete without a new GPU signal.
+            collection_changed_ = true;
+            return;
+        }
         throw std::length_error("Visibility capture observation capacity exhausted");
     }
     bool Initialized() const noexcept {
@@ -146,12 +188,12 @@ public:
         q.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
         if(FAILED(dev->CreateQueryHeap(&q,IID_PPV_ARGS(&times))))throw std::runtime_error("Native visibility time heap failed");
         D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rd{};rd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;rd.Width=kSegments*16;
+        D3D12_RESOURCE_DESC rd{};rd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;rd.Width=kReadbackBytes;
         rd.Height=1;rd.DepthOrArraySize=rd.MipLevels=1;rd.SampleDesc.Count=1;rd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         Microsoft::WRL::ComPtr<ID3D12Resource>rb;
         if(FAILED(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&rd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&rb))))throw std::runtime_error("Native visibility readback failed");
         if(FAILED(queue->GetTimestampFrequency(&frequency_))||!frequency_||frequency_>UINT64_MAX/1000000000ull)throw std::runtime_error("Native visibility timestamp frequency failed");
-        void*p=nullptr;D3D12_RANGE range{0,kSegments*16};
+        void*p=nullptr;D3D12_RANGE range{0,kReadbackBytes};
         if(FAILED(rb->Map(0,&range,&p)))throw std::runtime_error("Native visibility map failed");
         mapped_=static_cast<const uint64_t*>(p);counts_=std::move(counts);times_=std::move(times);readback_=std::move(rb);
         // Query storage is published once for this backend's lifetime.
@@ -159,11 +201,12 @@ public:
     }
     void CollectLocked(uint64_t completed){
         if(completed==UINT64_MAX)throw std::runtime_error("GPU removed during native visibility report");
+        if (!collection_changed_ && completed == collected_fence_) return;
         live_segments_.ForEach([&](unsigned i) {
-            auto&s=segments_[i];if(!s.resolved||!s.fence||s.fence>completed)return;
+            auto&s=segments_[i];if(!s.closed||!s.fence||s.fence>completed)return;
             auto&r=reports_[s.report_slot];uint64_t samples=0,ticks=0;
-            std::memcpy(&samples,mapped_+i*2,8);r.samples+=samples;
-            if(s.final){std::memcpy(&ticks,mapped_+i*2+1,8);r.timestamp=(ticks/frequency_)*1000000000ull+(ticks%frequency_)*1000000000ull/frequency_;}
+            std::memcpy(&samples,mapped_+i,8);r.samples+=double(samples)*s.guest_per_sample;
+            if(s.final){std::memcpy(&ticks,mapped_+kSegments+i,8);r.timestamp=(ticks/frequency_)*1000000000ull+(ticks%frequency_)*1000000000ull/frequency_;}
             if(!r.pending)throw std::logic_error("Visibility segment accounting underflow");
             --r.pending;s={};live_segments_.Remove(i);
         });
@@ -173,10 +216,12 @@ public:
             if(r.ended&&capture_)for(auto&entry:*capture_)if(entry.id==r.id){
                 // Copy only after the real segment fences completed. Never
                 // consume the report or change its game-owned delivery flag.
-                entry.value->Publish({r.timestamp,uint32_t(r.samples)});entry={};break;
+                entry.value->Publish({r.timestamp,Count(r)});entry={};break;
             }
             if(r.discard)ReleaseReport(index);
         });
+        collected_fence_ = completed;
+        collection_changed_ = false;
     }
     // The caller holds the lock and has collected its completed fence value.
     template<class Wait>void OpenSegmentLocked(ID3D12GraphicsCommandList*cl,Wait&&wait,std::unique_lock<std::mutex>&lock){
@@ -187,7 +232,7 @@ public:
             lock.unlock();try{wait(first);}catch(...){lock.lock();throw;}lock.lock();CollectLocked(first);index=live_segments_.FirstFree();
             if(index==kSegments)throw std::length_error("Native visibility segment retirement failed");
         }
-        const auto slot=ReportSlot(active_);segments_[index].report_slot=slot;open_=index;
+        const auto slot=active_slot_;segments_[index].report_slot=slot;segments_[index].guest_per_sample=guest_per_sample_;open_=index;
         ++reports_[slot].pending;
         ++reports_[slot].unsubmitted;
         live_segments_.Add(index);
@@ -198,7 +243,7 @@ public:
     void OpenSegmentWithCompletion(ID3D12GraphicsCommandList* cl, Completed&& completed, Wait&& wait) {
         if (!Initialized()) return;
         std::unique_lock lock(mutex_);
-        if (!active_ || open_ != kSegments) return;
+        if (active_slot_ == kReports || open_ != kSegments) return;
         CollectLocked(completed());
         OpenSegmentLocked(cl,wait,lock);
     }
@@ -210,25 +255,41 @@ public:
         std::unique_lock lock(mutex_);CollectLocked(completed);
         // A repeated CLEAR starts a new counter;old GPU writes retain ownership
         // until completion even though their result is no longer requested.
-        if(active_){CloseSegment(cl,false);auto&r=Find(active_);r.ended=r.discard=true;active_=0;}
+        if(active_slot_!=kReports){
+            CloseSegment(cl,false);
+            auto& r=reports_[active_slot_];r.ended=r.discard=true;active_slot_=kReports;
+        }
         const auto slot = live_reports_.FirstFree();
         if(slot==kReports)throw std::length_error("Unconsumed native visibility reports exhausted");
-        if(++serial_==0)throw std::overflow_error("Native visibility identity wrapped");
-        reports_[slot].id=active_=serial_;live_reports_.Add(slot);
+        // The opaque handle includes the slot for direct lookup. Its
+        // serial still distinguishes successive owners of the slot.
+        if (serial_ == UINT64_MAX / kReports)
+            throw std::overflow_error("Native visibility identity wrapped");
+        reports_[slot].id = ++serial_ * kReports + slot;
+        live_reports_.Add(slot);
+        active_slot_ = slot;
         OpenSegmentLocked(cl,wait,lock);
     }
     gpu::VisibilityReport End(ID3D12GraphicsCommandList*cl){
         std::lock_guard lock(mutex_);
-        if(!active_)throw std::logic_error("Visibility report without active counter");
-        auto&r=Find(active_);CloseSegment(cl,true);r.ended=true;
-        gpu::VisibilityReport result{active_};active_=0;return result;
+        if(active_slot_==kReports)throw std::logic_error("Visibility report without active counter");
+        auto&r=reports_[active_slot_];CloseSegment(cl,true);r.ended=true;
+        gpu::VisibilityReport result{r.id};active_slot_=kReports;return result;
     }
     void BeforeSubmit(ID3D12GraphicsCommandList*cl){
         if (!Initialized()) return;
-        std::lock_guard lock(mutex_);if(active_&&open_!=kSegments)CloseSegment(cl,false);}
+        std::lock_guard lock(mutex_);
+        if(active_slot_!=kReports&&open_!=kSegments)CloseSegment(cl,false);
+        // Resolve only ended queries from this list. Keeping counts and
+        // timestamps in separate planes lets adjacent slots share a command.
+        ResolvePending(cl, counts_.Get(), D3D12_QUERY_TYPE_OCCLUSION, false);
+        ResolvePending(cl, times_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, true);
+    }
     void Submitted(uint64_t fence){
         if (!Initialized() || !fence) return;
         std::lock_guard lock(mutex_);
+        // Completion can be observed before this fence is attached to its queries.
+        if (fence <= collected_fence_) collection_changed_ = true;
         awaiting_submission_.ForEach([&](unsigned index) {
             auto& segment = segments_[index];
             auto& report = reports_[segment.report_slot];
@@ -257,7 +318,7 @@ public:
         std::lock_guard lock(mutex_);CollectLocked(completed);const auto index=ReportSlot(id.value);auto&r=reports_[index];
         if(r.delivery!=delivery)throw std::invalid_argument("Visibility report delivery owner mismatch");
         if(!r.ended||r.pending)return std::nullopt;
-        gpu::VisibilityResult result{r.timestamp,uint32_t(r.samples)};ReleaseReport(index);return result;
+        gpu::VisibilityResult result{r.timestamp,Count(r)};ReleaseReport(index);return result;
     }
 };
 }

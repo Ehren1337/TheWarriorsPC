@@ -4,12 +4,16 @@ set "GAME_SDK=%~dp0vendor\temp-recomp"
 if defined TEMP_RECOMP_SDK (
     set "GAME_SDK=%TEMP_RECOMP_SDK%"
 ) else (
-    rem Use the pinned shared runtime or the adjacent shared SDK.
+    rem Use the pinned shared runtime, else a shared SDK beside this folder or beside its parent.
     findstr /b /l /c:"# Build-kit source layout: shared SDK" "%~dp0vendor\temp-recomp\cmake\NativeXboxRuntime.cmake" >nul 2>nul
     if errorlevel 1 (
         set "GAME_SDK=%~dp0..\temp-recomp"
         findstr /b /l /c:"# Build-kit source layout: shared SDK" "%~dp0..\temp-recomp\cmake\NativeXboxRuntime.cmake" >nul 2>nul
-        if errorlevel 1 goto :missing_shared_sdk
+        if errorlevel 1 (
+            set "GAME_SDK=%~dp0..\..\temp-recomp"
+            findstr /b /l /c:"# Build-kit source layout: shared SDK" "%~dp0..\..\temp-recomp\cmake\NativeXboxRuntime.cmake" >nul 2>nul
+            if errorlevel 1 goto :missing_shared_sdk
+        )
     )
 )
 if not exist "%GAME_SDK%\scripts\build_game.ps1" (

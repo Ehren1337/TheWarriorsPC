@@ -56,6 +56,8 @@ void InitializeSourcePresentation3925(){
                     callback_service::DeliveryScope scope(*backend, completion, gamma, true);
                     d3d::PresentFramebufferOffset(physical);
                 });
+            // The displayed count was committed above; wake a throttled Present.
+            kernel::NotifyPresentedFrame();
 
         });}
         catch(const xdk::SourcePresentation3925::Canceled&){

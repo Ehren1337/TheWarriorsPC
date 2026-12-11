@@ -1,6 +1,7 @@
 // Explicit performance comparison only. Runtime supplies a unique host-thread
 // token for diagnostics; uploads and frame changes share the device lock.
 #pragma once
+#include "../runtime/guest_cpu_gate.h"
 #include "native_preparation_control.h"
 #include <limits>
 #include <utility>
@@ -23,7 +24,7 @@ inline uint64_t NativeSourceThreadToken(){
 }
 class NativeSourceComparison {
     NativePreparationControl control_;
-    std::recursive_mutex& mutex_;
+    temp_recomp::GuestRecursiveMutex& mutex_;
     uint64_t last_=0,handoffs_=0;
     std::atomic<uint64_t> owner_{0};bool active_=false;
     std::array<uint64_t,2> calls_{},words_{};
@@ -34,7 +35,7 @@ class NativeSourceComparison {
         if(last_&&last_!=token)++handoffs_;last_=token;
     }
 public:
-    NativeSourceComparison(bool native,std::filesystem::path path,std::recursive_mutex&mutex):control_(native,std::move(path)),mutex_(mutex){
+    NativeSourceComparison(bool native,std::filesystem::path path,temp_recomp::GuestRecursiveMutex&mutex):control_(native,std::move(path)),mutex_(mutex){
         if(!control_.Enabled())throw std::invalid_argument("Native source comparison needs a control file");
     }
     bool Native()const{std::lock_guard lock(mutex_);return control_.Native();}
@@ -42,10 +43,10 @@ public:
     struct Stats{std::array<uint64_t,2>calls,words;uint64_t handoffs;};
     Stats Totals(uint64_t token){std::lock_guard lock(mutex_);Observe(token);return {calls_,words_,handoffs_};}
     class Call {
-        std::unique_lock<std::recursive_mutex> lock_;
+        std::unique_lock<temp_recomp::GuestRecursiveMutex> lock_;
         NativeSourceComparison*owner_;bool native_,completed_=false;
         friend class NativeSourceComparison;
-        explicit Call(NativeSourceComparison&owner,std::unique_lock<std::recursive_mutex>lock):lock_(std::move(lock)),owner_(&owner),native_(owner.Native()){}
+        explicit Call(NativeSourceComparison&owner,std::unique_lock<temp_recomp::GuestRecursiveMutex>lock):lock_(std::move(lock)),owner_(&owner),native_(owner.Native()){}
     public:
         Call(const Call&)=delete;Call&operator=(const Call&)=delete;
         ~Call(){owner_->active_=false;}

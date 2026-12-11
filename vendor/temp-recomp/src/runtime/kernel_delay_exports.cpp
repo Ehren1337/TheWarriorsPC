@@ -4,6 +4,7 @@
 
 #include "core/guest_execution_scope.h"
 #include "core/profile.h"
+#include "guest_cpu.h"
 #include "kernel/polling_delay.h"
 #include "kernel_exports.h"
 #include "kernel_object_services.h"

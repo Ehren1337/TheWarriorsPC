@@ -1,7 +1,7 @@
 // Exact dependency classification for supported constant-only queued prefixes.
 // Other packets remain recorded but never masquerade as self-contained uploads.
 #pragma once
-#include "runtime/uniform_record.h"
+#include "uniform_record.h"
 #include <span>
 namespace temp_recomp {
 enum class UniformPrefixKind:uint8_t{Constants,OtherMethod,InvalidHeader,Truncated,InvalidNativeRecord};

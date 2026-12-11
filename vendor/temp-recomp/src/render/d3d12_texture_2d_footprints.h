@@ -76,6 +76,11 @@ struct Texture2DFootprints {
         return {{format, mip_width, mip_height, 1, pitch}, rows, row_bytes, (rows - 1) * pitch + row_bytes};
     }
 
+    D3D12TextureTransfer TransferAt(uint32_t subresource) const noexcept {
+        const auto level = At(subresource);
+        return {{0, level.footprint}, level.rows, level.row_bytes, level.bytes};
+    }
+
     static constexpr uint32_t Align(uint32_t value, uint32_t alignment) noexcept {
         return (value + alignment - 1) & ~(alignment - 1);
     }
@@ -85,30 +90,7 @@ inline D3D12TextureTransfer QueryTextureUpload2D(ID3D12Device& device, const D3D
     const auto shape = Texture2DFootprints::Describe(desc);
     if (!shape || subresource >= shape.subresources)
         return D3D12TextureTransfer::Query(device, desc, subresource);
-    const auto level = shape.At(subresource);
-    return {{0, level.footprint}, level.rows, level.row_bytes, level.bytes};
-}
-
-inline bool PrepareTextureUploadLayout2D(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, unsigned count, TextureUploadLayout& layout) {
-    const auto shape = Texture2DFootprints::Describe(desc);
-    if (!device || !shape || !count || count > layout.MaxSubresources || count > shape.subresources)
-        return PrepareTextureUploadLayout(device, desc, count, layout);
-
-    uint64_t offset = 0;
-    for (unsigned i = 0; i < count; ++i) {
-        const auto level = shape.At(i);
-        layout.footprints[i] = {offset, level.footprint};
-        layout.rows[i] = level.rows;
-        layout.row_bytes[i] = level.row_bytes;
-        offset += level.bytes;
-        if (i + 1 < count) {
-            constexpr uint64_t mask = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1;
-            offset = (offset + mask) & ~mask;
-        }
-    }
-    layout.count = count;
-    layout.bytes = offset;
-    return true;
+    return shape.TransferAt(subresource);
 }
 
 } // namespace temp_recomp

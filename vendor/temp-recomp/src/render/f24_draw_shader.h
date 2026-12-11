@@ -66,6 +66,8 @@ float XboxWindowDepth(uint bits) {
             "    o.pos = q;\n    o.xbox_window_z = p.z;\n");
         break;
     case F24VertexDepth::NormalizedRhw: {
+        // surf.w is the widened frame's offset here, not the first host pixel center: near edges stay where they are
+        ReplaceF24ShaderText(source, "    float first = surf.w;\n", "    float first = 0.5;\n");
         ReplaceF24ShaderText(source, "    precise float4 p = oPos;\n",
             "    precise float4 p = oPos;\n    p.x += surf.w;\n");
         if (integer_position) {

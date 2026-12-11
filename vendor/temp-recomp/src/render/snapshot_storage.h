@@ -28,6 +28,7 @@ SOFTWARE.
 #include "../runtime/core/host_memory_writes.h"
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -44,9 +45,6 @@ inline bool SnapshotStorageReuse(){
         if(!v||!std::strcmp(v,"1"))return true;if(!std::strcmp(v,"0"))return false;
         throw std::invalid_argument("TEMP_RECOMP_SNAPSHOT_STORAGE_REUSE must be0or1");}();return enabled;
 }
-inline bool AllowExactPaletteSnapshotReuse(){
-    return temp_recomp::SnapshotCaptureScope::Enabled();
-}
 
 inline std::shared_ptr<SnapshotStoragePool> SnapshotPool(){
     // Live storage leases keep this state alive after static-owner shutdown.
@@ -57,6 +55,16 @@ inline SnapshotStorageStats GetSnapshotStorageStats(){
     return SnapshotStorageReuse()?SnapshotPool()->Stats():SnapshotStorageStats{};
 }
 inline void PurgeSnapshotStorage(){if(SnapshotStorageReuse())SnapshotPool()->Purge();}
+
+struct SnapshotPayloadObservation {
+    std::atomic<size_t> buffers{0}, capacity{0};
+    static bool Enabled() noexcept {
+        static const bool enabled = std::getenv("TEMP_RECOMP_HOST_HEAP_FRAMES") != nullptr;
+        return enabled;
+    }
+};
+inline SnapshotPayloadObservation live_snapshot_payload;
+
 class SnapshotStorage final {
     std::shared_ptr<SnapshotStoragePool>pool_;
     SnapshotStoragePool::Buffer buffer_;
@@ -87,8 +95,18 @@ public:
             }
             buffer_.source={source.data(),allocation,{},std::move(interior)};
         }else if(!contents_reused_)buffer_.bytes.assign(source.begin(),source.end());
+        if (buffer_.bytes.capacity() && SnapshotPayloadObservation::Enabled()) {
+            live_snapshot_payload.buffers.fetch_add(1, std::memory_order_relaxed);
+            live_snapshot_payload.capacity.fetch_add(buffer_.bytes.capacity(), std::memory_order_relaxed);
+        }
     }
-    ~SnapshotStorage(){if(pool_)pool_->Retire(std::move(buffer_.bytes), std::move(buffer_.source));}
+    ~SnapshotStorage(){
+        if (buffer_.bytes.capacity() && SnapshotPayloadObservation::Enabled()) {
+            live_snapshot_payload.capacity.fetch_sub(buffer_.bytes.capacity(), std::memory_order_relaxed);
+            live_snapshot_payload.buffers.fetch_sub(1, std::memory_order_relaxed);
+        }
+        if (pool_) pool_->Retire(std::move(buffer_.bytes), std::move(buffer_.source));
+    }
     // The caller supplies a proof for the read that produced this buffer.
     void RememberProvenSource(SnapshotStoragePool::Source source) noexcept {
         if (pool_) {

@@ -243,6 +243,8 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 uint32_t t = uint32_t(next + ops[0].imm.value.s);
                 if (t == next) {  // call $+5 only pushes eip
                     Line(Fmt("\tX86_PUSH32(0x%Xu);", next));
+                } else if (an_.coroutine_starts.contains(va)) {
+                    Line(Fmt("\tX86_PUSH32(0x%Xu); x86_coroutine_call(ctx, base, 0x%Xu);", next, t));
                 } else if (an_.functions.count(t)) {
                     std::string preparation_call=Fmt("%s(ctx, base);",FuncName(t).c_str());
                     if(auto p=preparation_calls_.find(va);p!=preparation_calls_.end()){
@@ -287,11 +289,11 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                         Line("\t" + preparation_call);
                         Line("#endif");
                     } else if (const auto writer = crt_buffered_writers_.find(entry_);
-                               writer != crt_buffered_writers_.end() && va == writer->second.call &&
-                               t == writer->second.byte_writer && !preparation_calls_.contains(va)) {
+                               writer != crt_buffered_writers_.end() && writer->second.contains(t) &&
+                               !preparation_calls_.contains(va)) {
                         Line(Fmt("\tX86_PUSH32(0x%Xu);", next));
                         Line("#if defined(_WIN32) && defined(__clang__)");
-                        Line(Fmt("\tif (crt_direct_byte_writer) __imp__%s(ctx, base); else", FuncName(t).c_str()));
+                        Line(Fmt("\tif (crt_direct_byte_writer_%08X) __imp__%s(ctx, base); else", t, FuncName(t).c_str()));
                         Line("#endif");
                         Line("\t" + preparation_call);
                     } else {
@@ -319,7 +321,12 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                 const char* kind = movie==MovieOp::Service ? "Service" :
                                    movie==MovieOp::Acquire ? "Acquire" :
                                    movie==MovieOp::Release ? "Release" : nullptr;
-                if (kind) {
+                if (movie==MovieOp::AudioQuery) {
+                    Line(Fmt("\t{ uint32_t t = %s; auto* movie_pass = kernel::NativeMovieWaitScope::Observe(ctx);"
+                             " if (movie_pass) movie_pass->EnterAudio(t);", Read(ops[0], ea).c_str()));
+                    Line(Fmt("\tX86_PUSH32(0x%Xu); x86_icall(ctx, base, t);",next));
+                    Line("\tif (movie_pass) movie_pass->ReturnAudio(ctx.eax); }");
+                } else if (kind) {
                     Line(Fmt("\t{ uint32_t t = %s; auto* movie_pass = kernel::NativeMovieWaitScope::Observe(ctx);"
                              " if (movie_pass) movie_pass->EnterCallback(temp_recomp::MovieCallback::%s, t);",
                              Read(ops[0], ea).c_str(),kind));
@@ -333,11 +340,23 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
             }
             if (movie==MovieOp::Retry) {
                 const auto& wait=*movie_wait_;
-                std::string admission="\t{ static const bool enabled=kernel::NativeMovieWaitEnabled()";
+                std::string admission="\t{ static const bool enabled=true";
                 for (const auto target : wait.originals)
                     admission += Fmt(" && x86_native_identity_%s()",FuncName(target).c_str());
-                admission += Fmt(";\n\tkernel::WithNativeMovieWait(ctx,enabled,{0x%Xu,0x%Xu,0x%Xu},[&] {\n",
-                                 wait.service,wait.acquire_callback,wait.release_callback);
+                admission += ";\n";
+                if (wait.audio_ring)
+                    admission += Fmt("\tstatic const uint32_t audio=x86_native_identity_%s() ? 0x%Xu : 0;\n",
+                                     FuncName(wait.audio_ring->entry).c_str(), wait.audio_ring->entry);
+                admission += Fmt("\tkernel::WithNativeMovieWait(ctx,enabled,{0x%Xu,0x%Xu,0x%Xu%s},[&] {\n",
+                                 wait.service,wait.acquire_callback,wait.release_callback,wait.audio_ring ? ",audio" : "");
+                body_.insert(call_start,admission);
+                Line("\t}); }");
+            }
+            if (movie==MovieOp::FrameRetry) {
+                std::string admission="\t{ static const bool enabled=true";
+                for (const auto target : movie_frame_wait_->originals)
+                    admission += Fmt(" && x86_native_identity_%s()",FuncName(target).c_str());
+                admission += ";\n\tkernel::WithNativeFrameWait(ctx,enabled,[&] {\n";
                 body_.insert(call_start,admission);
                 Line("\t}); }");
             }
@@ -352,6 +371,8 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
                                              va, target, identity.c_str()));
                 Line("\t});");
             }
+            // the code after this call reads the flags the callee returned
+            if (flag_returns_.reloads.contains(va)) Line("\tcf = ctx.cf; zf = ctx.zf; sf = ctx.sf; of = ctx.of; pf = ctx.pf;");
             pending_.valid = false;
             return;
         }
@@ -389,7 +410,9 @@ void CodeGen::EmitInsn(uint32_t va, const ZydisDecodedInstruction& in, const Zyd
         }
         case ZYDIS_MNEMONIC_RET: {
             uint32_t n = in.operand_count_visible && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? uint32_t(ops[0].imm.value.u) : 0;
-            Line(Fmt("\tctx.esp += %u; return;", 4 + n));
+            if (flag_returns_.rets.contains(va)) Line("\tX86_SAVE_FLAGS();");
+            if (an_.switch_rets.contains(va)) Line(Fmt("\tx86_switch_ret(ctx, base, %u); return;", n));
+            else Line(Fmt("\tctx.esp += %u; return;", 4 + n));
             pending_.valid = false;
             return;
         }

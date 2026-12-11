@@ -32,13 +32,24 @@ enum TexKind : uint8_t { kTexNone, kTex2D, kTex3D, kTexCube };
 
 struct TexInfo {
     uint8_t kind = kTexNone;
-    uint8_t rect = 0;    // linear texture, coordinates in texels
+    uint8_t rect = 0;    // kTexRect: linear texture, coordinates in texels; the signed channels above it
     uint8_t shadow = 0;  // depth texture: 1 D24, 2 D16
-    uint8_t flags = 0;   // kTexWide; bits 0 and 1 are a backend extension's
+    uint8_t flags = 0;   // bits 0 and 1 are a backend extension's
 };
 enum : uint8_t {
     kTexArraySlice = 8, // Texture2DArray SRV of one 2D image
     kTexWide = 4,  // an upscaled target shrunk by the pass: each tap averaged over console texels
+    kTexClampWithBorderU = 16,
+    kTexClampWithBorderV = 32,
+    kTexQuincunx = 64,   // the console's blur filters over LOD 0
+    kTexGaussian = 128,
+};
+
+// TexInfo::rect
+enum : uint8_t {
+    kTexRect = 3,
+    kTexSignedRaw = 8,    // the signed channels are stored as they are, not with the top bit flipped
+    kTexSignedShift = 4,  // ImageSignedChannels from here
 };
 
 struct PixelKey {
@@ -56,6 +67,8 @@ struct PixelKey {
     uint32_t flat = 0, two_sided = 0;
     uint32_t proj = 0;       // fixed function: bit per stage sampled at coordinates divided by w
     uint32_t quad = 0;       // a screen quad: QuadHlsl
+    uint32_t signed_source = 0;  // a signed blend equation's draw: the output bytes as two's complement
+    uint32_t reserved = 0;
     bool operator==(const PixelKey& o) const;
 };
 

@@ -30,5 +30,9 @@ namespace input {
 // the controller on that port, then GameInfo::pad
 Pad Poll(int port);
 void Rumble(int port, uint16_t left, uint16_t right);
+// The renderer, about 60 times a second while the game is held for a pause: the controllers work the pause menu.
+void PollPaused(float seconds);
+// Called after shutdown is requested, before the host releases input backing.
+void StopPortPolling();
 
 }  // namespace input

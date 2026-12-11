@@ -35,16 +35,6 @@ SOFTWARE.
 
 namespace kernel {
 
-inline bool NativeDecimalPrefixEnabled() noexcept {
-    const char* setting = std::getenv("TEMP_RECOMP_NATIVE_DECIMAL_PREFIX");
-    return !setting || (setting[0] == '1' && setting[1] == '\0');
-}
-
-inline bool NativeDecimalNormalizationEnabled() noexcept {
-    const char* setting = std::getenv("TEMP_RECOMP_NATIVE_DECIMAL_NORMALIZATION");
-    return !setting || (setting[0] == '1' && setting[1] == '\0');
-}
-
 inline bool NativeDecimalProductEnabled() noexcept {
     const char* setting = std::getenv("TEMP_RECOMP_NATIVE_DECIMAL_PRODUCT");
     return setting && setting[0] == '1' && setting[1] == '\0';

@@ -43,14 +43,19 @@ inline D3D12_SAMPLER_DESC NativeStageSampler(const SamplerState &s, bool shadow,
                             (linear(kSamplerMagLinear) ? 1u << 2 : 0) |
                             (linear(kSamplerMipLinear) ? 1u : 0));
   uint32_t an = s.max_anisotropy;
+  const bool clamp_border = s.address_u == SamplerAddress::ClampWithBorder ||
+                            s.address_v == SamplerAddress::ClampWithBorder ||
+                            s.address_w == SamplerAddress::ClampWithBorder;
   if (forced_aniso && linear(kSamplerMinLinear) && linear(kSamplerMipEnabled) &&
-      levels > 1 && !shadow)
+      levels > 1 && !shadow && !clamp_border)
     an = forced_aniso;
   if (an > 1) {
     out.Filter = D3D12_FILTER_ANISOTROPIC;
     out.MaxAnisotropy = std::min(an, 16u);
   }
-  auto address = [](SamplerAddress a) {
+  auto address = [&](SamplerAddress a) {
+    if (a == SamplerAddress::ClampWithBorder)
+      a = UsesSamplingBorder(s, a) ? SamplerAddress::Border : SamplerAddress::Clamp;
     return D3D12_TEXTURE_ADDRESS_MODE(uint32_t(a) + 1);
   };
   out.AddressU =

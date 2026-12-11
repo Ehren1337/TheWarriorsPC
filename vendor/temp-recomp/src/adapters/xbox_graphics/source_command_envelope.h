@@ -24,7 +24,7 @@ SOFTWARE.
 // Source submission policy carried forward from runtime/xdk/d3d8.cpp.
 #pragma once
 
-#include "../../render/runtime/uniform_record.h"
+#include "../../render/uniform_record.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -46,13 +46,16 @@ constexpr bool IsSourcePresentationEnvelope3925(uint32_t header) noexcept {
     return header == 0x41d8c || header == 0x4012c || header == 0x40110;
 }
 
-constexpr SourcePacketBoundary ClassifySourcePacketBoundary(uint32_t header, bool older) noexcept {
+// presentation: the library submits its flips with software methods the walker consumes. short_fence: its fence
+// packet starts with the semaphore offset instead of a command callback.
+constexpr SourcePacketBoundary ClassifySourcePacketBoundary(uint32_t header, bool presentation,
+                                                            bool short_fence) noexcept {
     using Boundary = SourcePacketBoundary;
-    if (older && IsSourcePresentationEnvelope3925(header)) return Boundary::Presentation3925;
+    if (presentation && IsSourcePresentationEnvelope3925(header)) return Boundary::Presentation3925;
     switch (header) {
     case 0x81d8c: return Boundary::Callback;
     case 0x4a310: return Boundary::Fence;
-    case 0x41d70: return older ? Boundary::Fence : Boundary::Ordinary;
+    case 0x41d70: return short_fence ? Boundary::Fence : Boundary::Ordinary;
     case 0x817c8: return Boundary::VisibilityBegin;
     case 0x817cc: return Boundary::VisibilityEnd;
     case TEMP_UNIFORM_RECORD_KIND: return Boundary::Uniform;

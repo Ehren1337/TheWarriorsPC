@@ -432,11 +432,15 @@ HLE_STDCALL(XNetStartup, 1) {
     Init();
     return 0;
 }
+// wVersion is the lower of the version asked for and 2.2, the highest there is, as Winsock gives it. Midnight Club 3
+// asks for 2.0 and stops when it gets another.
 HLE_STDCALL(WSAStartup, 2) {
     Init();
     if (a[1]) {
+        const uint32_t asked = a[0] & 0xFFFF, highest = 0x0202;
+        const auto order = [](uint32_t version) { return (version & 0xFF) << 8 | version >> 8; };  // major, minor
         std::memset(HostPtr(a[1]), 0, 400);
-        W32(a[1], 0x02020202);  // wVersion, wHighVersion
+        W32(a[1], (order(asked) < order(highest) ? asked : highest) | highest << 16);  // wVersion, wHighVersion
     }
     return 0;
 }
@@ -473,6 +477,20 @@ uint32_t OnlineCleanup() {
 }  // namespace
 HLE_STDCALL(XOnlineStartup, 1) { return OnlineStartup(a[0]); }
 HLE_STDCALL(XOnlineCleanup, 0) { return OnlineCleanup(); }
+// XOnlineGetUsers(users, count): the accounts stored on the hard disk and on memory units. The runtime stores
+// none, so as the library does with an empty store: its 16 records of 0x70 bytes cleared, count 0, S_OK. Before
+// XOnlineStartup the library has no online object and fails. UIX's init stops on that failure (Call of Duty 3
+// showed its disc error).
+HLE_STDCALL(XOnlineGetUsers, 2) {
+    {
+        std::lock_guard<std::mutex> lock(g_online_lock);
+        if (!g_online_clients) return 0x80150005u;  // XONLINE_E_NOT_INITIALIZED
+    }
+    if (!a[0] || !a[1]) throw std::invalid_argument("XOnlineGetUsers without its output");
+    std::memset(HostPtr(a[0]), 0, 16 * 0x70);
+    W32(a[1], 0);
+    return 0;
+}
 HLE_STDCALL(WSAGetLastError, 0) { return t_error; }
 
 HLE_STDCALL(XNetRandom, 2) {

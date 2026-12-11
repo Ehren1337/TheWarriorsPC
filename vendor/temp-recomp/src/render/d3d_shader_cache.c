@@ -123,9 +123,20 @@ static int initialize(void)
 }
 static int path_from_key(const unsigned char key[32],WCHAR path[MAX_PATH])
 {
-    WCHAR hex[65];const WCHAR digits[]=L"0123456789abcdef";
-    for(unsigned i=0;i<32;++i){hex[i*2]=digits[key[i]>>4];hex[i*2+1]=digits[key[i]&15];}hex[64]=0;
-    return swprintf(path,MAX_PATH,L"%ls\\%ls.dxbc",directory,hex)>0;
+    static const WCHAR digits[]=L"0123456789abcdef";
+    static const WCHAR extension[]=L".dxbc";
+    const size_t length=wcslen(directory);
+    if(length+1+64+sizeof(extension)/sizeof(*extension)>MAX_PATH)return 0;
+
+    memcpy(path,directory,length*sizeof(*path));
+    WCHAR *suffix=path+length;
+    *suffix++=L'\\';
+    for(unsigned i=0;i<32;++i){
+        *suffix++=digits[key[i]>>4];
+        *suffix++=digits[key[i]&15];
+    }
+    memcpy(suffix,extension,sizeof(extension));
+    return 1;
 }
 static int key_path(const void *source,SIZE_T length,const char *name,
                     const char *entry,const char *profile,UINT flags1,UINT flags2,

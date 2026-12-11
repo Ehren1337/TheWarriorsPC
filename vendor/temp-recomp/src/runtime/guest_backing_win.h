@@ -1,4 +1,4 @@
-// Adapted from vendor/xbox-xbe-recomp/runtime/kernel/memory.cpp.
+// Adapted from XboxXBERecomp runtime/kernel/memory.cpp.
 // SPDX-License-Identifier: MIT
 //
 // Copyright (c) 2026 TGP482
@@ -30,6 +30,70 @@
 
 namespace temp_recomp {
 
+namespace detail {
+
+struct GuestPlaceholderFunctions {
+    using Alloc = PVOID (WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    using Map = PVOID (WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG,
+                              MEM_EXTENDED_PARAMETER*, ULONG);
+    Alloc reserve = nullptr;
+    Map map = nullptr;
+};
+
+inline GuestPlaceholderFunctions LoadGuestPlaceholderFunctions() noexcept {
+    const auto module = GetModuleHandleW(L"KernelBase.dll");
+    if (!module) return {};
+    return {
+        reinterpret_cast<GuestPlaceholderFunctions::Alloc>(GetProcAddress(module, "VirtualAlloc2")),
+        reinterpret_cast<GuestPlaceholderFunctions::Map>(GetProcAddress(module, "MapViewOfFile3"))
+    };
+}
+
+inline uint8_t* TryMapGuestPlaceholders(const GuestPlaceholderFunctions& functions, HANDLE section,
+                                       const std::array<size_t, 6>& cuts, uint64_t hint) noexcept {
+    const auto process = GetCurrentProcess();
+    auto* base = static_cast<uint8_t*>(functions.reserve(process, reinterpret_cast<void*>(hint),
+        cuts.back(), MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, nullptr, 0));
+    if (!base) return nullptr;
+
+    // Each split leaves the two new ranges reserved. All five pieces remain
+    // owned while the two physical aliases and the three private ranges replace them.
+    const size_t last = cuts.size() - 2;
+    size_t split = 0;
+    for (; split < last; ++split) {
+        if (!VirtualFree(base + cuts[split], cuts[split + 1] - cuts[split],
+                         MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
+            break;
+    }
+    size_t replaced = 0;
+    if (split == last) {
+        for (; replaced <= last; ++replaced) {
+            auto* address = base + cuts[replaced];
+            const auto bytes = cuts[replaced + 1] - cuts[replaced];
+            const auto installed = replaced % 2
+                ? functions.map(section, process, address, 0, bytes, MEM_REPLACE_PLACEHOLDER,
+                                PAGE_READWRITE, nullptr, 0)
+                : functions.reserve(process, address, bytes, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER,
+                                    PAGE_NOACCESS, nullptr, 0);
+            if (!installed) break;
+        }
+        if (replaced > last) return base;
+    }
+
+    // A failed split leaves a single remainder. An installed shared view
+    // must be unmapped, while private reservations and placeholders use VirtualFree.
+    for (size_t index = 0; index <= split; ++index) {
+        auto* address = base + cuts[index];
+        if (index < replaced && index % 2)
+            UnmapViewOfFile(address);
+        else
+            VirtualFree(address, 0, MEM_RELEASE);
+    }
+    return nullptr;
+}
+
+} // namespace detail
+
 // The caller supplies two ordered, allocation-aligned aliases in a flat guest
 // range, separated and surrounded by private space. On success the mappings
 // live for the process lifetime. Both views share one physical backing.
@@ -48,6 +112,19 @@ inline uint8_t* MapGuestBackingWindows(size_t address_space_bytes, uint32_t firs
     if (!section) return nullptr;
 
     uint8_t* result = nullptr;
+    const auto placeholders = detail::LoadGuestPlaceholderFunctions();
+    if (placeholders.reserve && placeholders.map) {
+        for (const auto hint : hints) {
+            result = detail::TryMapGuestPlaceholders(placeholders, section, cuts, hint);
+            if (result) {
+                CloseHandle(section);
+                return result;
+            }
+        }
+    }
+
+    // Older Windows builds, or a host that refuses placeholder operations,
+    // can use the original attempt with its complete rollback.
     for (const auto hint : hints) {
         const auto probe = VirtualAlloc(reinterpret_cast<void*>(hint), address_space_bytes,
                                         MEM_RESERVE, PAGE_NOACCESS);

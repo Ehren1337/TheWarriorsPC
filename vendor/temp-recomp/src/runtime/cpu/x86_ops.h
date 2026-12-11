@@ -96,6 +96,11 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 // Runtime services supplied by the host adapter.
 void x86_icall(X86Context& ctx, uint8_t* base, uint32_t target);
 void x86_resume(X86Context& ctx, uint8_t* base, const X86Resume& r);
+// Guest coroutines that copy their stack (guest_coroutines.h): the scheduler's call that starts one, a call of a
+// context-switch saver, and a return after a stack switch.
+void x86_coroutine_call(X86Context& ctx, uint8_t* base, uint32_t target);
+void x86_coroutine_point(X86Context& ctx, uint32_t continuation);
+void x86_switch_ret(X86Context& ctx, uint8_t* base, uint32_t bytes);
 void x86_kernel(X86Context& ctx, uint8_t* base, uint32_t ordinal);
 [[noreturn]] void x86_trap(X86Context& ctx, uint32_t va, const char* what);
 void x86_priv(X86Context& ctx, uint32_t va, const char* what);
@@ -121,11 +126,7 @@ inline const bool native_normal_float_loads = [] {
 
 // Convert m32 operands without consulting or changing MXCSR. The stack still
 // uses binary64, and guest x87 exception/status delivery is not implemented here.
-inline double x87_load32(uint32_t raw) {
-    if (temp_recomp::cpu_policy::native_normal_float_loads) {
-        double value;
-        if (temp_recomp::TryNativeNormalFloatLoad(raw, value)) return value;
-    }
+__attribute__((noinline)) inline double x87_load32_integer(uint32_t raw) {
     __asm__ volatile("" : "+r"(raw));
     const uint64_t sign = uint64_t(raw >> 31) << 63;
     const unsigned exponent = (raw >> 23) & 255;
@@ -146,6 +147,28 @@ inline double x87_load32(uint32_t raw) {
     double value;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+__attribute__((always_inline)) inline double x87_load32(uint32_t raw) {
+    if (temp_recomp::cpu_policy::native_normal_float_loads) {
+        double value;
+        if (temp_recomp::TryNativeNormalFloatLoad(raw, value)) return value;
+    }
+    if ((raw & 0x7fffffffu) == 0) {
+        const uint64_t bits = uint64_t(raw) << 32;
+        double value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+    return x87_load32_integer(raw);
+}
+
+// A previously loaded binary32 value widens exactly. Only NaNs acquire
+// the quiet bit on the way from the guest memory operand to the x87 stack.
+inline uint32_t x87_store_loaded32(const X86Context& ctx, uint32_t raw) {
+    // Keep the pushed state observable if the following guest store faults.
+    __asm__ volatile("" : : "m"(ctx) : "memory");
+    return raw | ((raw & 0x7fffffffu) > 0x7f800000u ? 0x00400000u : 0u);
 }
 
 __attribute__((noinline)) inline uint32_t x87_store32_slow(uint64_t raw, unsigned rc) {
@@ -193,12 +216,13 @@ __attribute__((always_inline)) inline uint32_t x87_store32(X86Context& ctx, doub
     }
     uint32_t out = uint32_t((magnitude - 0x3800000000000000ull) >> 29);
     const uint32_t tail = uint32_t(raw) & 0x1fffffffu;
-    if (tail) {
-        const unsigned rc = (ctx.fcw >> 10) & 3;
-        const bool increment = rc == 0 ?
-            (tail > 0x10000000u || (tail == 0x10000000u && (out & 1))) :
-            rc != 3 && ((rc == 1) == bool(sign));
-        out += increment;
+    if (!tail) return sign | out;
+    const unsigned rc = (ctx.fcw >> 10) & 3;
+    if (rc == 0) {
+        // The carry rounds above half, and the low retained bit resolves ties.
+        out += (tail + 0x0fffffffu + (out & 1)) >> 29;
+    } else {
+        out += rc != 3 && ((rc == 1) == bool(sign));
     }
     return sign | out;
 }
@@ -299,7 +323,7 @@ inline double x87_round(X86Context& ctx, double v) {
 // C++ cast and raise invalid on an input which should return integer indefinite.
 // Guest x87 RC stays independent of MXCSR. This retains the existing binary64
 // model; full x87 status/80bit/unmasked-exception delivery are separate concerns.
-template<class T>inline T x87_to_integer(X86Context&ctx,double v){
+template<class T, bool PreferNearest = false>inline T x87_to_integer(X86Context&ctx,double v){
     static_assert(std::is_integral_v<T>&&std::is_signed_v<T>&&(sizeof(T)==2||sizeof(T)==4||sizeof(T)==8));
     uint64_t bits;std::memcpy(&bits,&v,8);__asm__("":"+r"(bits));
     constexpr unsigned limit=1023+sizeof(T)*8-1;
@@ -330,6 +354,18 @@ template<class T>inline T x87_to_integer(X86Context&ctx,double v){
         const bool round_to_one = mode == 0 ? magnitude > 0x3fe0000000000000ull
                                              : magnitude != 0 && mode == (negative ? 1u : 2u);
         return round_to_one ? (negative ? T(-1) : T(1)) : T(0);
+    }
+    if constexpr (PreferNearest) {
+        static_assert(sizeof(T) == 8);
+        // The compiler selects this for an integer spill followed by a
+        // reload. For nearest rounding, skip the fractional-bit test on a
+        // normal, in-range value. The immediate suppresses SSE inexact.
+        if (exponent < integral_exponent && (ctx.fcw & 0xc00) == 0) {
+            int64_t rounded;
+            __asm__ volatile("roundsd $8,%0,%0" : "+x"(v));
+            __asm__ volatile("cvttsd2si %1,%0" : "=r"(rounded) : "x"(v));
+            return rounded;
+        }
     }
     if (exponent < integral_exponent && (bits & ((uint64_t(1) << (integral_exponent - exponent)) - 1)) != 0) {
         // Bit 3 suppresses the precision exception. Bit 2 is zero, so the
@@ -368,6 +404,9 @@ template<class T>inline T x87_to_integer(X86Context&ctx,double v){
 inline int32_t x87_to_i32(X86Context&ctx,double v){return x87_to_integer<int32_t>(ctx,v);}
 inline int16_t x87_to_i16(X86Context&ctx,double v){return x87_to_integer<int16_t>(ctx,v);}
 inline int64_t x87_to_i64(X86Context&ctx,double v){return x87_to_integer<int64_t>(ctx,v);}
+inline int64_t x87_to_i64_before_reload(X86Context& ctx, double value) {
+    return x87_to_integer<int64_t, true>(ctx, value);
+}
 
 inline double x87_load80(const uint8_t* p) {
     uint64_t mant;

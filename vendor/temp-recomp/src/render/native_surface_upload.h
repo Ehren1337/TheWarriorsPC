@@ -37,5 +37,4 @@ public:
     virtual ~SurfaceUploadSource()=default;
     virtual bool Capture(const Surface&,ImageView&pixels)=0;
 };
-inline bool UseNativeSurfaceUploads(const char*value){return !value || !std::strcmp(value,"1");}
 } // namespace gpu

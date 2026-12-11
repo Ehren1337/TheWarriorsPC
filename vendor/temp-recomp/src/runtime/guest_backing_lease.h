@@ -90,6 +90,17 @@ public:
     BackingLease(const BackingLease&)=delete;
     BackingLease&operator=(const BackingLease&)=delete;
     bool Contains(uint32_t address,uint32_t bytes)const;
+    // Existing commitment and ownership proofs still apply. The result is
+    // valid only during this lease's current held interval.
+    bool PrivatePagesHaveDefaultProtection() const noexcept;
+    // Access to committed pages with private backing, including ordinary heap
+    // reservations. Physical callers must verify ownership separately.
+    bool AllowsCommittedPrivate(uint32_t address, uint32_t bytes, bool write) const;
+    // Validate a managed conversion's writable scratch and adjacent read-only
+    // arguments under the same backing lease as the conversion itself.
+    bool AllowsStackConversion(const uint8_t* base, uint32_t frame, uint32_t sp, uint32_t arguments) const;
+    // Current CPU permissions after the caller has proved the physical allocation.
+    bool AllowsPhysicalWrite(uint32_t address, uint32_t bytes) const noexcept;
     // Live access to an SDK-owned XBE reservation or committed stack allocation.
     // Holds only while this lease stays locked and no same-thread mutation runs.
     bool AllowsManagedPrivate(uint32_t address, uint32_t bytes, bool write) const;

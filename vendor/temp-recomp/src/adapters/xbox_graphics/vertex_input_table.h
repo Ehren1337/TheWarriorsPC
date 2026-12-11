@@ -29,6 +29,7 @@ SOFTWARE.
 #include <utility>
 #include <span>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 namespace xdk {
 using VertexInputTable5849=std::array<uint32_t,64>;
@@ -37,11 +38,18 @@ inline std::shared_ptr<gpu::VertexShader> CaptureVertexInputTable5849(
     const VertexInputTable5849& table,uint32_t handle){
     auto shader=std::make_shared<gpu::VertexShader>();shader->handle=handle;
     for(unsigned reg=0;reg<16;++reg){
-        const auto stream=table[reg*4],offset=table[reg*4+1],type=table[reg*4+2],tess=table[reg*4+3];
+        // D3DVERTEXSHADERINPUT: stream, offset, format, then a tessellation type byte and source byte. The two bytes
+        // after them are padding the library never reads (Call of Duty 3 leaves heap fill there).
+        const auto stream=table[reg*4],offset=table[reg*4+1],type=table[reg*4+2],tess=table[reg*4+3]&0xFFFFu;
         gpu::VertexFormat format;
         if(!DecodeVertexFormat(type,format))throw std::invalid_argument("Unknown native input-table format");
         if(format==gpu::VertexFormat::None)continue;
-        if(stream>=16||tess)throw std::invalid_argument("Unsupported native input-table stream/tessellator");
+        if(stream>=16||tess){
+            char text[160];
+            std::snprintf(text,sizeof(text),"Unsupported native input-table stream/tessellator: register %u stream %u offset %u format %08X tessellation %08X",
+                          reg,stream,offset,type,tess);
+            throw std::invalid_argument(text);
+        }
         const auto bytes=gpu::StorageOf(format).bytes;
         if(offset>std::numeric_limits<uint32_t>::max()-bytes)throw std::invalid_argument("Native input-table offset overflow");
         shader->inputs[reg]={int(stream),offset,type};

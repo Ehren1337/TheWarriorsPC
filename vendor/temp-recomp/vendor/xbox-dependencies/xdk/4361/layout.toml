@@ -1,0 +1,67 @@
+# Partial XDK 4361 layout, verified from the original routines named below (Burnout default.xbe).
+# The code is 4134's with some device record fields moved: the register base, reference count,
+# depth scale and supersampling four bytes later, the display driver record's blank, gamma and
+# swap fields four or eight bytes later and the fence report eight bytes later. Unknown fields
+# are intentionally absent. The original library keeps its own device record and writes its
+# command stream; the runtime reads these fields.
+[layout]
+CDevice_Push = 0x0                  # PushReserve reads the cursor
+CDevice_PushThreshold = 0x4         # PushReserve compares the cursor with it
+CDevice_Flags = 0x8                 # CreateDevice ors BehaviorFlags & 0x10 into it
+CDevice_BaseVertex = 0x1c           # SetIndices stores BaseVertexIndex
+CDevice_Time = 0x30                 # SetFence advances it by two; resources keep it
+CDevice_VertexShader = 0x380        # SetVertexShader stores the record
+CDevice_VertexShaderHandle = 0x384  # and the public handle or FVF word
+CDevice_VertexProgramStart = 0x388  # SelectVertexShader stores the program address
+CDevice_IndexBuffer = 0x38c         # SetIndices stores the internal buffer reference
+CDevice_RegisterBase = 0x43c        # the device init stores the register base it mapped
+CDevice_ReferenceCount = 0x440      # Release counts it down and destroys the device at the last one
+CDevice_ZScale = 0x450              # SetRenderTarget writes the depth format's scale
+CDevice_SuperSampleX = 0x458        # Clear and viewport emission scale X by it
+CDevice_SuperSampleY = 0x45c        # and Y
+CDevice_Transforms = 0x750          # SetTransform copies 64 bytes at base + type*64
+CDevice_Viewport = 0x9d0            # SetViewport stores X/Y/Width/Height/MinZ/MaxZ
+CDevice_ScreenSpaceOffset = 0x9e8   # viewport emission adds it
+CDevice_Textures = 0xa78            # SetTexture reads and stores [stage]
+CDevice_Palettes = 0xa88            # SetPalette reads and stores [stage]
+CDevice_RenderTarget = 0x2070       # SetRenderTarget stores it
+CDevice_Depth = 0x2074              # and the depth surface
+CDevice_BufferCount = 0x2078        # the frame buffer init stores the number of buffers
+CDevice_BackBuffer = 0x207c         # surface pointer array: the back buffer
+CDevice_FrontBuffer = 0x2080        # and the surface being scanned out
+CDevice_AutoDepth = 0x2088          # the frame buffer init stores the depth buffer, the device init reads it
+CDevice_VBlankCallback = 0x2430     # the vertical blank handler calls it with an info pointer
+CDevice_VBlankEvent = 0x2434        # BlockUntilVerticalBlank clears +4 and waits on it
+CDevice_VBlankCount = 0x2460        # the vertical blank handler increments it
+CDevice_GammaRamps = 0x2484         # SetGammaRamp copies to the display driver record + 0x21c + index*0x300
+CDevice_GammaPending = 0x2a84       # and marks + 0x81c + index*4 for the vertical blank
+CDevice_SwapCount = 0x2ac4          # Swap increments and returns it
+CDevice_FenceReport = 0x2ad4        # the device init stores the fence report page (4134: 0x2acc)
+CDevice_Size = 0x2ae0               # CreateDevice clears this much on failure
+DirtyFlags_DeviceInit = 0x7f7f      # the device init ors it into D3D__DirtyFlags
+
+TextureState_Stage = 32             # SetTextureStageStateNotInline indexes stage*32+type dwords
+Stream_Size = 12                    # SetStreamSource indexes the stream table by n*12
+Stream_Stride = 0x0                 # and stores the stride here
+Stream_Buffer = 0x8                 # and the vertex buffer here
+VertexShader_RecordVersion = 4134   # shader records, render-state table and command stream are 4134's
+Tile_RecordVersion = 4134           # SetTile's CPU shadow and driver this pointer
+CDevice_Tiles = 0x211c
+CDevice_TileController = 0x2268
+Tile_Count = 8
+Tile_Size = 24
+
+# DSOUND
+CDirectSoundStream_Vtable = 0x0      # the stream constructor stores the first vtable
+CDirectSoundStream_Vtable2 = 0x4     # and the second
+# the effects image header, read by CDirectSound_DownloadEffectsImage
+EffectsImage_Skip0 = 0x804
+EffectsImage_Skip1 = 0x80c
+EffectsImage_Desc = 0x818
+
+Xapi_UtilityMountVersion = 3911     # the same BOOL mount and NTSTATUS/TLS error helper
+Xapi_InputVersion = 3911            # XInputOpen sets the last error, GetState copies the report when
+                                    # the controller is gone, SetState writes the report envelope
+XPP_Current = 0x0                   # XGetDevices returns it
+XPP_Changed = 0x4                   # XGetDeviceChanges consumes it
+XPP_Previous = 0x8                  # both update it

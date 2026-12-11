@@ -105,6 +105,7 @@ private:
     std::mutex lock_;
     std::array<Page, MaxPages> slots_{};
     D3D12UploadSlice base_{};
+    Microsoft::WRL::ComPtr<ID3D12Fence> completion_;
     uint64_t next_generation_ = 0, completed_ = 0;
     uint32_t count_ = 0, page_bytes_ = 0, open_page_ = MaxPages;
     bool filling_ = false;
@@ -127,7 +128,7 @@ private:
         open_page_ = MaxPages;
     }
 
-    bool Attach(D3D12UploadSlice storage, uint32_t bytes, uint32_t page_bytes) {
+    bool Attach(D3D12UploadSlice storage, uint32_t bytes, uint32_t page_bytes, ID3D12Fence* completion) {
         std::lock_guard guard(lock_);
         if (base_.res || !storage.res || !storage.cpu || !storage.gpu || storage.gpu % 256 ||
             !page_bytes || page_bytes % 256 || !bytes || bytes % page_bytes || bytes / page_bytes > MaxPages ||
@@ -139,6 +140,7 @@ private:
             address > UINT64_MAX - storage.off || storage.gpu != address + storage.off)
             return false;
         base_ = storage;
+        completion_ = completion;
         count_ = bytes / page_bytes;
         page_bytes_ = page_bytes;
         return true;
@@ -167,6 +169,19 @@ public:
             CloseOpenPage();
             index = 0;
             while (index != count_ && !slots_[index].Idle(completed_)) ++index;
+            if (index == count_ && completion_) {
+                // A page can be reusable before the renderer refreshes its
+                // completion floor. Poll only if a page has no live owners.
+                const auto end = slots_.begin() + count_;
+                if (std::any_of(slots_.begin(), end, [](const Page& page) { return page.live == 0; })) {
+                    const auto observed = completion_->GetCompletedValue();
+                    if (observed != UINT64_MAX && observed > completed_) {
+                        completed_ = observed;
+                        index = 0;
+                        while (index != count_ && !slots_[index].Idle(completed_)) ++index;
+                    }
+                }
+            }
             if (index == count_) return false;
             slots_[index] = {};
             if (append) open_page_ = index;
@@ -260,6 +275,7 @@ private:
             return false;
         slots_ = {};
         base_ = {};
+        completion_.Reset();
         count_ = 0;
         completed_ = 0;
         open_page_ = MaxPages;

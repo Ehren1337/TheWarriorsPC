@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <tuple>
 
 Analysis::Analysis(const xbe::Image& image, const Config& config) : img(image), cfg(config) {
     ZydisDecoderInit(&dec_, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32);
@@ -192,7 +193,7 @@ static uint32_t DiscoveryTraceEntry() {
     return entry;
 }
 
-bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) {
+bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls, bool allow_instruction_overlap) {
     auto reject=[&](uint32_t at,const char* reason){
         if(entry==DiscoveryTraceEntry())
             std::fprintf(stderr,"discovery reject %08X at %08X: %s\n",entry,at,reason);
@@ -259,7 +260,7 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                 if (trusted) break;
                 return reject(va,"outside code");
             }
-            if (cover_[va - lo_] != 0 && (!trusted || cover_[va - lo_] == 3)) {
+            if (cover_[va - lo_] != 0 && (cover_[va - lo_] == 3 || (!trusted && !allow_instruction_overlap))) {
                 if (trusted) break;
                 if(cover_[va-lo_]==3&&call_before_table(va,ring,nring))break;
                 return reject(va,"covered instruction interior or table data");
@@ -279,7 +280,8 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                 // real control flow wins over a guessed entry decoded across these bytes: both decodes are kept
                 bool data = false;
                 for (uint32_t i = 0; i < insn.len; i++) data |= !IsCode(va + i) || cover_[va + i - lo_] == 3;
-                if (!trusted) return reject(va,"instruction overlaps existing instruction/table");
+                if (!trusted && (!allow_instruction_overlap || data))
+                    return reject(va,"instruction overlaps existing instruction/table");
                 if (data) break;
             }
             local.push_back({va, insn});
@@ -317,7 +319,43 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                     uint32_t bound = 0;
                     uint32_t byte_table = 0;
                     ZydisRegister byte_idx = ZYDIS_REGISTER_NONE;
-                    for (int k = 1; k < 4 && k < nring; k++) {
+                    bool above = false;  // an unsigned range check follows the cmp
+                    // A bound compared from a register the code set just before: mov r, n or push n / pop r.
+                    const auto constant_in = [&](int from, ZydisRegister reg, uint32_t& value) {
+                        const auto largest = [](ZydisRegister r) {
+                            return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, r);
+                        };
+                        for (int m = from; m < 8 && m < nring; m++) {
+                            ZydisDecodedInstruction qi;
+                            ZydisDecodedOperand qo[ZYDIS_MAX_OPERAND_COUNT];
+                            if (!Decode(ring[(nring - 1 - m) & 7], qi, qo)) return false;
+                            bool writes = false;
+                            for (int i = 0; i < qi.operand_count_visible; i++)
+                                writes |= qo[i].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                          (qo[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && largest(qo[i].reg.value) == reg;
+                            if (!writes) continue;
+                            if (qi.mnemonic == ZYDIS_MNEMONIC_MOV && qo[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                                qo[0].size == 32) {
+                                value = uint32_t(qo[1].imm.value.u);
+                                return true;
+                            }
+                            if (qi.mnemonic != ZYDIS_MNEMONIC_POP) return false;
+                            for (int p = m + 1; p < 8 && p < nring; p++) {
+                                if (!Decode(ring[(nring - 1 - p) & 7], qi, qo)) return false;
+                                if (qi.mnemonic == ZYDIS_MNEMONIC_PUSH && qo[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                                    value = uint32_t(qo[0].imm.value.u);
+                                    return true;
+                                }
+                                for (int i = 0; i < qi.operand_count; i++)  // nothing between may move the stack
+                                    if ((qo[i].type == ZYDIS_OPERAND_TYPE_REGISTER && largest(qo[i].reg.value) == ZYDIS_REGISTER_ESP) ||
+                                        (qo[i].type == ZYDIS_OPERAND_TYPE_MEMORY && qo[i].mem.base == ZYDIS_REGISTER_ESP))
+                                        return false;
+                            }
+                            return false;
+                        }
+                        return false;
+                    };
+                    for (int k = 1; k < 8 && k < nring; k++) {
                         uint32_t pa = ring[(nring - 1 - k) & 7];
                         ZydisDecodedInstruction pi;
                         ZydisDecodedOperand po[ZYDIS_MAX_OPERAND_COUNT];
@@ -328,11 +366,35 @@ bool Analysis::Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls) 
                             po[1].mem.base != ZYDIS_REGISTER_NONE && po[1].mem.disp.has_displacement) {
                             byte_table = uint32_t(po[1].mem.disp.value);
                             byte_idx = po[1].mem.base;
+                            continue;
                         }
+                        above |= pi.mnemonic == ZYDIS_MNEMONIC_JNBE || pi.mnemonic == ZYDIS_MNEMONIC_JNB;
+                        // Further back the compiler has moved other work between the cmp and the jump. The index must
+                        // still be the compared one.
+                        if (k >= 3) {
+                            const ZydisRegister used = byte_idx != ZYDIS_REGISTER_NONE ? byte_idx : idx;
+                            bool written = pi.meta.category == ZYDIS_CATEGORY_CALL || (k > 3 && !above);
+                            for (int i = 0; i < pi.operand_count_visible; i++)
+                                written |= po[i].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                           (po[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+                                           ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, po[i].reg.value) == used;
+                            if (written) break;
+                        }
+                        uint32_t compared = 0;
                         if (pi.mnemonic == ZYDIS_MNEMONIC_CMP && po[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                            po[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                            (po[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                             (po[1].type == ZYDIS_OPERAND_TYPE_REGISTER && po[0].size == 32 &&
+                              constant_in(k + 1, ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, po[1].reg.value),
+                                          compared)))) {
                             ZydisRegister r = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32, po[0].reg.value);
-                            if (r == idx || r == byte_idx) bound = uint32_t(po[1].imm.value.u) + 1;
+                            if (po[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) compared = uint32_t(po[1].imm.value.u);
+                            if (r == idx || r == byte_idx) bound = compared + 1;
+                            // An index that cannot be 0 addresses its byte table from before the table's start.
+                            for (uint32_t i = 0; k > 3 && byte_table && i < bound && i < 4096; i++) {
+                                const uint32_t a = byte_table + i;
+                                if (IsCode(a) && (cover_[a - lo_] == 1 || cover_[a - lo_] == 2 || seen.count(a) ||
+                                                  a == uint32_t(jo[0].mem.disp.value))) bound = 0;
+                            }
                             break;
                         }
                     }
@@ -432,7 +494,97 @@ bool Analysis::PlausibleEntry(uint32_t va) const {
         Flow f = it->second.flow;
         if (f == Flow::Jmp || f == Flow::JmpIndirect || f == Flow::Ret) return true;
     }
+    // alignment filler that starts where an entry could
+    for (uint32_t n = 2; n < 16 && !(va & 15) && va >= lo_ + n; n++)
+        if (cover_[va - n - lo_] == 0 && FillerEnd(va - n) == va && PlausibleEntry(va - n)) return true;
     return false;
+}
+
+// An undecoded va that PlausibleEntry accepts because the byte before it is a return (0xC3) or padding (0x90,
+// 0xCC) may sit inside an instruction that merely contains that byte (add ebx, imm32 is 81 C3 imm32; Madden NFL
+// 06's call at 2D002B has a 90 in its rel32, and a .rdata word 002D002D made a false entry there that hid the
+// function at 2CFF00). Decode forward from the closest earlier 16-byte boundary that follows padding or is a known
+// entry: true only when that decode shows the byte inside a longer instruction that is no nop (66 90 is padding).
+// Without such a boundary, or where the decode meets a jump table or fails, the guess stands.
+bool Analysis::PaddingByteInsideInstruction(uint32_t va) const {
+    auto byte = [&](uint32_t a) -> int {
+        int64_t o = img.Offset(a);
+        return o < 0 ? -1 : img.file[size_t(o)];
+    };
+    if (va < lo_ + 2 || va > hi_ || cover_[va - 1 - lo_] != 0) return false;
+    if (const int before = byte(va - 1); before != 0xC3 && before != 0x90 && before != 0xCC) return false;
+    for (uint32_t a = (va - 1) & ~15u; a > lo_ && va - a <= 4096; a -= 16) {
+        const int pb = byte(a - 1);
+        if (!functions.count(a) && pb != 0xCC && pb != 0x90) continue;
+        if (cover_[a - lo_] != 0 && !insns_.count(a)) continue;
+        for (uint32_t at = a; at < va;) {
+            if (cover_[at - lo_] == 3) return false;
+            uint32_t len;
+            if (auto it = insns_.find(at); it != insns_.end()) {
+                len = it->second.len;
+            } else {
+                ZydisDecodedInstruction in;
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                if (!Decode(at, in, ops)) return false;
+                len = in.length;
+            }
+            if (at + len > va - 1) {
+                if (at == va - 1 && len == 1) return false;
+                ZydisDecodedInstruction in;
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+                return !Decode(at, in, ops) || in.mnemonic != ZYDIS_MNEMONIC_NOP;
+            }
+            at += len;
+        }
+        return false;
+    }
+    return false;
+}
+
+// The 16-byte boundary reached from va by the instructions assemblers align code with, or 0. They change nothing:
+// nop, mov reg, reg, lea reg, [reg+0], and short jumps to the boundary.
+uint32_t Analysis::FillerEnd(uint32_t va) const {
+    const uint32_t end = (va + 15) & ~15u;
+    for (uint32_t at = va; at < end;) {
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if (!Decode(at, in, ops) || in.length > end - at) return 0;
+        const auto& to = ops[0];
+        const auto& from = ops[1];
+        if (in.mnemonic == ZYDIS_MNEMONIC_JMP) {
+            if (in.length != 2 || to.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+                at + in.length + uint32_t(to.imm.value.s) != end) return 0;
+        } else if (in.mnemonic == ZYDIS_MNEMONIC_MOV || in.mnemonic == ZYDIS_MNEMONIC_LEA) {
+            if (to.type != ZYDIS_OPERAND_TYPE_REGISTER || to.size != 32) return 0;
+            if (in.mnemonic == ZYDIS_MNEMONIC_MOV
+                    ? from.type != ZYDIS_OPERAND_TYPE_REGISTER || from.reg.value != to.reg.value
+                    : from.mem.base != to.reg.value || from.mem.index != ZYDIS_REGISTER_NONE || from.mem.disp.value != 0)
+                return 0;
+        } else if (in.mnemonic != ZYDIS_MNEMONIC_NOP) {
+            return 0;
+        }
+        at += in.length;
+    }
+    return end > va ? end : 0;
+}
+
+// MSVC adapts a stack callback to a member function by loading its first
+// argument into ECX and tail-jumping to the actual method. A decoded code
+// pointer can establish this entry even if speculative discovery decoded
+// instructions across its callee. Keep verified jump-table bytes protected.
+bool Analysis::IsStackCallbackAdapter(uint32_t va) {
+    ZydisDecodedInstruction in;
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+    if (!PlausibleEntry(va) || !Decode(va, in, ops) || in.mnemonic != ZYDIS_MNEMONIC_MOV ||
+        in.operand_count_visible != 2 || in.address_width != 32 ||
+        ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER || ops[0].reg.value != ZYDIS_REGISTER_ECX ||
+        ops[1].type != ZYDIS_OPERAND_TYPE_MEMORY || ops[1].size != 32 ||
+        ops[1].mem.base != ZYDIS_REGISTER_ESP || ops[1].mem.index != ZYDIS_REGISTER_NONE ||
+        !ops[1].mem.disp.has_displacement || ops[1].mem.disp.value != 4)
+        return false;
+    Insn tail;
+    return DecodeFlow(va + in.length, tail, nullptr) && tail.flow == Flow::Jmp &&
+           tail.target != va && IsCode(tail.target) && PlausibleEntry(tail.target);
 }
 
 void Analysis::Adopt(const std::vector<uint32_t>& calls, bool trusted) {
@@ -502,7 +654,7 @@ void Analysis::SeedPointers(bool late) {
             }
             continue;
         }
-        if (cov != 0 || !PlausibleEntry(c)) {
+        if (cov != 0 || !PlausibleEntry(c) || PaddingByteInsideInstruction(c)) {
             rejected++;
             continue;
         }
@@ -511,6 +663,14 @@ void Analysis::SeedPointers(bool late) {
             functions.insert(c);
             added++;
             Adopt(calls, false);
+            // A word that points at nop filler before a 16-byte boundary is most likely a constant: the
+            // walk from it makes the function after the filler its tail, so that function, whose own
+            // address may only sit in a code section's table, would have no entry (MechAssault demo:
+            // a .rdata word 1E92D4 hid a render state setter at 1E92E0). It gets one here too.
+            const int64_t at = img.Offset(c);
+            if (at >= 0 && img.file[size_t(at)] == 0x90)
+                if (const uint32_t after = FillerEnd(c); after && !functions.count(after) && insns_.count(after))
+                    functions.insert(after);
         } else {
             rejected++;
         }
@@ -528,6 +688,10 @@ void Analysis::GapFill() {
         }
         int64_t o = img.Offset(va);
         uint8_t b = o >= 0 ? img.file[size_t(o)] : 0;
+        if (const uint32_t filler = FillerEnd(va)) {
+            va = filler;
+            continue;
+        }
         if (b == 0xCC || b == 0x90 || b == 0x00 || !PlausibleEntry(va)) {
             va++;
             continue;
@@ -593,7 +757,8 @@ void Analysis::Run() {
             imm++;
         } else if (cov == 0) {
             std::vector<uint32_t> calls;
-            if (Walk(v, false, &calls)) {
+            if (Walk(v, false, &calls) ||
+                (IsStackCallbackAdapter(v) && Walk(v, false, &calls, true))) {
                 functions.insert(v);
                 imm++;
                 Adopt(calls, false);
@@ -656,10 +821,11 @@ void Analysis::MakeFunction(uint32_t va) {
 // discovery cannot find the later non-local destination. Preserve its original
 // implementation and expose only the direct caller's instruction boundary.
 void Analysis::NonlocalContinuations() {
-    std::map<uint32_t,bool> savers;
-    std::vector<std::pair<uint32_t,uint32_t>> calls;
+    enum class Saver : uint8_t { None, JumpBuffer, RegisterFile, ContextSwitch };
+    std::map<uint32_t,Saver> savers;
+    std::vector<std::tuple<uint32_t,uint32_t,Saver>> calls;
     for(const auto&[at,insn]:insns_)if(insn.flow==Flow::Call&&IsCode(insn.target)) {
-        auto[it,added]=savers.emplace(insn.target,false);
+        auto[it,added]=savers.emplace(insn.target,Saver::None);
         if(added){
             uint32_t available=0;const auto*bytes=Bytes(insn.target,available);
             const uint32_t size=temp_recomp::kJumpBufferSaverBytes;
@@ -679,12 +845,83 @@ void Analysis::NonlocalContinuations() {
                 offset+=decoded.length;
             }
             for(auto branch:branches)if(!boundaries.count(branch))valid=false;
-            it->second=valid;
+            if(valid)it->second=Saver::JumpBuffer;
+            else if(bytes&&available>=temp_recomp::kRegisterFileSaverBytes&&
+                    IsCode(insn.target+temp_recomp::kRegisterFileSaverBytes-1)&&
+                    temp_recomp::IsRegisterFileSaver(std::span<const uint8_t>(bytes,temp_recomp::kRegisterFileSaverBytes)))
+                it->second=Saver::RegisterFile;
+            else if(bytes&&available>=temp_recomp::kContextSwitchSaverBytes&&
+                    IsCode(insn.target+temp_recomp::kContextSwitchSaverBytes-1)&&
+                    temp_recomp::IsContextSwitchSaver(std::span<const uint8_t>(bytes,temp_recomp::kContextSwitchSaverBytes)))
+                it->second=Saver::ContextSwitch;
         }
-        if(it->second&&InsnAt(at+insn.len))calls.emplace_back(at,at+insn.len);
+        if(it->second!=Saver::None&&InsnAt(at+insn.len))calls.emplace_back(at,at+insn.len,it->second);
     }
-    for(auto[call,target]:calls){MakeFunction(target);if(!functions.count(target))continue;nonlocal_calls.emplace(call,target);continuations.insert(target);}
+    std::vector<uint32_t> schedulers;
+    for(auto[call,target,kind]:calls){
+        MakeFunction(target);if(!functions.count(target))continue;
+        nonlocal_calls.emplace(call,target);continuations.insert(target);
+        if(kind==Saver::ContextSwitch)coroutine_points.insert(call);
+        if(kind==Saver::RegisterFile)schedulers.push_back(target);
+    }
+    SwitchReturns();
+    // A coroutine scheduler: after saving its registers it reserves stack and calls the coroutine, and elsewhere
+    // returns into a stack it switched to. The instruction after that call is where a coroutine that was suspended
+    // and resumed later returns to.
+    for(auto continuation:schedulers){
+        const auto body=Body(continuation);
+        bool enters=false;std::vector<uint32_t> starts;
+        for(auto va:body){
+            ZydisDecodedInstruction in;ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+            if(!Decode(va,in,ops))continue;
+            if(const auto*i=InsnAt(va);i&&i->flow==Flow::Ret&&switch_rets.count(va))enters=true;
+            if(in.mnemonic!=ZYDIS_MNEMONIC_SUB||ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER||ops[0].reg.value!=ZYDIS_REGISTER_ESP||
+               ops[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE||ops[1].imm.value.u<0x1000)continue;
+            uint32_t at=va+in.length;
+            for(int step=0;step<6;++step){
+                const auto*i=InsnAt(at);
+                if(!i)break;
+                if(i->flow==Flow::Call){if(IsCode(i->target)&&InsnAt(at+i->len))starts.push_back(at);break;}
+                if(i->flow!=Flow::Normal)break;
+                at+=i->len;
+            }
+        }
+        if(!enters)continue;
+        for(auto call:starts){
+            const uint32_t next=call+InsnAt(call)->len;
+            MakeFunction(next);if(!functions.count(next))continue;
+            coroutine_starts.insert(call);continuations.insert(next);
+        }
+    }
     std::fprintf(stderr,"non-local jump continuations: %zu direct saver call sites;original bodies retained\n",nonlocal_calls.size());
+    if(!coroutine_points.empty()||!coroutine_starts.empty()||!switch_rets.empty())
+        std::fprintf(stderr,"coroutines: %zu context-switch saver calls, %zu scheduler starts, %zu returns after a stack switch\n",
+                     coroutine_points.size(),coroutine_starts.size(),switch_rets.size());
+}
+
+// A return in the straight line after esp was loaded from memory goes wherever the switched stack says: a longjmp
+// into saved registers, or a scheduler returning into a coroutine's stack it put back.
+void Analysis::SwitchReturns() {
+    for(const auto&[va,insn]:insns_){
+        if(insn.flow!=Flow::Normal)continue;
+        ZydisDecodedInstruction in;ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        if(!Decode(va,in,ops)||in.mnemonic!=ZYDIS_MNEMONIC_MOV||ops[0].type!=ZYDIS_OPERAND_TYPE_REGISTER||
+           ops[0].reg.value!=ZYDIS_REGISTER_ESP||ops[1].type!=ZYDIS_OPERAND_TYPE_MEMORY)continue;
+        uint32_t at=va+insn.len;
+        for(int step=0;step<32;++step){
+            const auto*i=InsnAt(at);
+            if(!i)break;
+            if(i->flow==Flow::Ret){switch_rets.insert(at);break;}
+            if(i->flow!=Flow::Normal||!Decode(at,in,ops)||in.mnemonic==ZYDIS_MNEMONIC_LEAVE)break;
+            bool writes_esp=false;
+            for(uint32_t k=0;k<in.operand_count_visible;++k)
+                if(ops[k].type==ZYDIS_OPERAND_TYPE_REGISTER&&ops[k].reg.value==ZYDIS_REGISTER_ESP&&
+                   (ops[k].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)&&in.mnemonic!=ZYDIS_MNEMONIC_ADD&&in.mnemonic!=ZYDIS_MNEMONIC_SUB)
+                    writes_esp=true;
+            if(writes_esp)break;
+            at+=i->len;
+        }
+    }
 }
 
 // MSVC C++ EH: a frame's handler thunk is "mov eax, FuncInfo; jmp __CxxFrameHandler". Its catch blocks and unwind

@@ -9,7 +9,8 @@ namespace temp_recomp {
 
 // One device, recording thread and ordered queue. Returned views are for the
 // current recording only. The caller seals that recording with its real queue
-// fence. Each immutable Source owns its encoded bytes and palette addresses.
+// fence. An immutable Source carries CPU-side metadata for recording.
+// Record retains the native resources used by the commands it emits.
 template<class Source, size_t Count>
 class D3D12DecodedTextureSlots {
     static_assert(Count > 0);
@@ -21,8 +22,16 @@ class D3D12DecodedTextureSlots {
         uint64_t last_used = 0;
         bool pending = false;
     };
+    struct SourceKey {
+        const Source* address = nullptr;
+        std::weak_ptr<const Source> owner;
+
+        bool Matches(const std::shared_ptr<const Source>& source) const noexcept {
+            return address == source.get() && !owner.owner_before(source) && !source.owner_before(owner);
+        }
+    };
     std::array<Entry, Count> entries_{};
-    std::array<std::shared_ptr<const Source>, Count> sources_{};
+    std::array<SourceKey, Count> sources_{};
     uint64_t submission_ = 0;
     uint64_t sequence_ = 0;
     size_t active_ = 0;
@@ -55,9 +64,9 @@ class D3D12DecodedTextureSlots {
         evictions_[eviction_count_] = {};
     }
 
-    void RememberEviction(const std::shared_ptr<const Source>& source, uint64_t used) noexcept {
+    void RememberEviction(const std::weak_ptr<const Source>& source, uint64_t used) noexcept {
         const size_t limit = Count - active_;
-        if (!limit || !source) return;
+        if (!limit || source.expired()) return;
         if (eviction_count_ < limit) {
             evictions_[eviction_count_++] = {source, used};
         } else {
@@ -122,7 +131,7 @@ public:
         // Binding an existing immutable decode only updates its usage.
         // Fence and eviction searches apply when writing a different source.
         for (size_t index = 0; index < active_; ++index) {
-            if (sources_[index] != source) continue;
+            if (!sources_[index].Matches(source)) continue;
             auto& entry = entries_[index];
             entry.pending = true;
             entry.last_used = ++sequence_;
@@ -152,8 +161,8 @@ public:
         const size_t index = static_cast<size_t>(available - entries_.data());
         const auto previous = FindEviction(source);
         if (previous != eviction_count_) ForgetEviction(previous);
-        RememberEviction(sources_[index], available->last_used);
-        sources_[index] = source;
+        RememberEviction(sources_[index].owner, available->last_used);
+        sources_[index] = {source.get(), source};
         available->pending = true;
         available->last_used = ++sequence_;
         output = available->slice.get();

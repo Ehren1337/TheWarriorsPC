@@ -23,6 +23,8 @@ SOFTWARE.
 */
 // Moved from the project's bundled runtime/app/app.h.
 #pragma once
+
+#include "../../storage/xbe_image_bytes.h"
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -32,6 +34,9 @@ SOFTWARE.
 
 namespace input {
 struct Pad;
+}
+namespace temp_recomp {
+enum class PauseAction : uint8_t;
 }
 
 // the host side: window, settings
@@ -43,6 +48,7 @@ struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
+    uint32_t render_scale = 0;       // percent of the console's own resolution, 25 to 800; 0 takes render_percent
     uint32_t fps_cap = 60;           // 0 unlimited
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks
@@ -54,6 +60,8 @@ struct Settings {
     std::string hdr = "off";
     uint32_t hdr_paper_white = 200;  // nits the game's white is shown at in HDR
     uint32_t hdr_peak = 0;           // nits nothing goes past in HDR, 0 the display's own maximum
+    bool xbox_blur = true;           // the console's quincunx and gaussian texture filters; off: plain linear
+    uint32_t start_notice_seconds = 8;  // capture runs: how long a start tells how to open the pause menu, 0 never
 };
 
 Settings& Get();
@@ -68,6 +76,8 @@ struct Mode {
 Mode Desktop();
 Mode Output();
 float RenderScale(uint32_t guest_height);
+void RenderScaleRefused(float kept);  // the GPU could not make the targets: the setting goes back to the scale in use
+std::string RenderScaleText();        // "2x", "Auto (1.5x)"
 // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
 bool Widescreen();
 // how much wider than 16:9 the frame is rendered, 1 to 4; exactly 1 when ultrawide is off, the output is not
@@ -99,11 +109,12 @@ std::filesystem::path ExeDir();
 // image (.iso), which it mounts as D:; false after telling the player what is missing
 struct GameFiles {
     std::filesystem::path dir;
-    std::vector<uint8_t> xbe;
+    temp_recomp::XbeImageBytes xbe;
 };
 bool FindGame(GameFiles& game);
 int Instance();  // --instance N on the command line, 0 without: a second copy on this PC for system link tests
 void* Window();  // HWND
+void PausePress(temp_recomp::PauseAction action);  // any thread: a button of the pause overlay (pause_menu.h)
 // boot splash: GameInfo::splash .bmp or .png beside the exe, up before the game window
 bool OpenSplash();        // window thread, at launch; false without one, and the game window opens at once
 void SplashFirstFrame();  // the game's first Swap: waits out the splash's minimum, then opens the game window
@@ -113,6 +124,7 @@ void OpenGameWindow(bool apply = true);  // any thread but the window thread's; 
 bool StartHandover();   // window thread, at launch; true: the game window starts hidden
 bool HandingOver();
 void FinishHandover();  // any thread but the window thread's: opens the game window, lets the old instance go
+void HandWindowOver();  // the outgoing instance, before the new one opens: its window goes without an animation
 
 // held around ImGui: the window thread's messages and the renderer's frame
 std::recursive_mutex& UiLock();
@@ -149,6 +161,16 @@ struct GameInfo {
     // a PC window has no overscan and shows them as black bars at the top and bottom. The host
     // presents these rows alone, scaled to the output. Height 0 presents the whole frame.
     uint32_t picture_top = 0, picture_height = 0;
+    const Settings* default_settings = nullptr;  // startup defaults before reading the settings file
+    // The frame caps the title was seen to keep its speed at, 0 uncapped. Two or more are a row of the pause menu.
+    // Without 0 the highest is the limit, whatever the settings file says.
+    std::vector<uint32_t> frame_rates;
+    // For a title that counts refreshes as time, where a frame has at least one: the refreshes a second of its
+    // display modes of 60, a multiple of 60 and of frame_rates. 0 leaves them at 60.
+    uint32_t refresh_rate = 0;
+    // The title's threads take turns on one guest processor, as on the Xbox, for a title whose own threads race when
+    // they run in parallel. Measure the title's CPU and frame times with and without it first.
+    bool one_guest_processor = false;
 };
 extern const GameInfo kGame;
 

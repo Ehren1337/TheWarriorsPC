@@ -1,4 +1,4 @@
-// Adapted from the project's XboxXBERecomp section loader. See vendor/xbox-xbe-recomp/LICENSE.
+// Adapted from the project's XboxXBERecomp section loader. See vendor/licenses/XboxXBERecomp/LICENSE.
 #pragma once
 
 #include <algorithm>

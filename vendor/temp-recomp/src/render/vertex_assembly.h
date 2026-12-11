@@ -63,7 +63,14 @@ class PreparedIndexRange16 {
 public:
     explicit PreparedIndexRange16(std::span<const uint16_t> values):values_(values){
         if(values.size()>UINT32_MAX)throw std::length_error("Native index range count overflow");
-        if(!values.empty()){const auto bounds=std::minmax_element(values.begin(),values.end());minimum_=*bounds.first;maximum_=*bounds.second;}
+        // Separate unsigned reductions let native code scan full rows at once.
+        uint16_t low = UINT16_MAX, high = 0;
+        for (const auto index : values) {
+            low = std::min(low, index);
+            high = std::max(high, index);
+        }
+        minimum_ = low;
+        maximum_ = high;
     }
     uint16_t Minimum()const{return minimum_;}uint16_t Maximum()const{return maximum_;}
     uint32_t Count()const{return uint32_t(values_.size());}

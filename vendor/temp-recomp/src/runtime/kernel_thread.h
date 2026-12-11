@@ -49,6 +49,7 @@ struct Thread : Object {
     std::deque<std::array<uint32_t, 4>> apcs;  // routine, arg1, arg2, arg3
     std::condition_variable resume_cv;
     X86Context* ctx = nullptr;
+    std::atomic<int> cpu_priority{8};  // 1 to 15, for guest_cpu.h
     Thread() : Object(ObjType::Thread) {}
 };
 using ThreadRef = std::shared_ptr<Thread>;
@@ -56,6 +57,7 @@ using ThreadRef = std::shared_ptr<Thread>;
 Thread* Current();
 ThreadRef CurrentRef();
 void NameHostThread(const char* name);
+void PrepareGuestThreads(bool one_processor);  // before the first one starts; ADX titles get one processor anyway
 void StartHostThread(const char* name, std::function<void(X86Context&)> fn);
 // Own completion explicitly; independent guest stack/TLS with the usual large host stack.
 std::shared_future<void> StartManagedHostThread(const char* name, std::function<void(X86Context&)> fn);
@@ -69,5 +71,6 @@ void SuspendPoint();           // blocks the current thread while it is suspende
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+void LogGuestThreads(int words);
 
 }  // namespace kernel

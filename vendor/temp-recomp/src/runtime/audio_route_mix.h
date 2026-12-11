@@ -53,8 +53,8 @@ class AudioRouteMix {
     std::vector<float> buses_;
 
 public:
-    template<class Voices, class IsMixInput, class RenderVoice>
-    void Render(Voices& voices, float* output, uint32_t frames,
+    template<class Voices, class Output, class IsMixInput, class RenderVoice>
+    void Render(Voices& voices, Output output, uint32_t frames,
                 IsMixInput is_mix_input, RenderVoice render_voice) {
         if (!frames) return;
         nodes_.clear();

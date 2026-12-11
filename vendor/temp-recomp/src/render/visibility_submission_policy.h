@@ -12,14 +12,15 @@ enum class VisibilitySubmissionPolicy {
 };
 
 constexpr bool VisibilityDefersAtWorkMarker(const char* value) noexcept {
-    return value && std::string_view(value) == "auto";
+    // The default defers only when the worker has a later published GPU marker.
+    return !value || std::string_view(value) == "auto";
 }
 
 inline VisibilitySubmissionPolicy ParseVisibilitySubmissionPolicy(const char* value) {
-    const std::string_view option = value ? value : "0";
+    if (VisibilityDefersAtWorkMarker(value)) return VisibilitySubmissionPolicy::PublishedWorkMarker;
+    const std::string_view option(value);
     if (option == "0") return VisibilitySubmissionPolicy::Immediate;
     if (option == "1") return VisibilitySubmissionPolicy::OnDemand;
-    if (VisibilityDefersAtWorkMarker(value)) return VisibilitySubmissionPolicy::PublishedWorkMarker;
     throw std::invalid_argument("TEMP_RECOMP_DEFER_VISIBILITY_SUBMIT must be 0, 1 or auto");
 }
 

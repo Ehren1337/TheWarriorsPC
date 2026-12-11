@@ -52,7 +52,7 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 [[gnu::noinline]]
 #endif
-inline void PlanGeneral(RasterBounds bounds, RasterProjection projection, float scale,
+inline void PlanGeneral(const RasterBounds& bounds, const RasterProjection& projection, float scale,
                         std::span<const uint32_t> words, bool exclusive, ScissorCoverage& out) {
     const auto coordinate = [](float value) {
         if (!std::isfinite(value)) throw std::invalid_argument("Nonfinite native scissor coordinate");
@@ -101,20 +101,21 @@ inline bool MatchesOriginViewport(RasterBounds bounds, ClipRectangle scissor) {
 } // namespace raster_coverage_detail
 
 // Scissor endpoints use the signed bit patterns of Xbox register words.
-inline void PlanRasterCoverage(RasterBounds bounds, RasterProjection projection,
+inline void PlanRasterCoverage(const RasterBounds& bounds, const RasterProjection& projection,
                                std::span<const uint32_t> words, bool exclusive, ScissorCoverage& out) {
-    if (words.size() > 32 || words.size() % 4 != 0)
-        throw std::invalid_argument("Invalid native scissor words");
-
-    const float width = float(projection.width), height = float(projection.height);
-    const float scale = width / projection.logical_width;
-    // Without widescreen expansion, clamping commutes with intersection.
-    // Zero regions or one inclusive region only need one output rectangle.
-    if (projection.center_offset != 0 || !projection.logical_width || words.size() > 4 ||
-        (!words.empty() && exclusive)) {
-        raster_coverage_detail::PlanGeneral(bounds, projection, scale, words, exclusive, out);
+    const auto count = words.size();
+    // These two exact sizes are already valid. Check the general shape only
+    // when a draw needs wider projections or more than one output rectangle.
+    if ((count != 0 && (count != 4 || exclusive)) ||
+        projection.center_offset != 0 || !projection.logical_width) {
+        if (count > 32 || count % 4 != 0)
+            throw std::invalid_argument("Invalid native scissor words");
+        raster_coverage_detail::PlanGeneral(bounds, projection,
+            float(projection.width) / projection.logical_width, words, exclusive, out);
         return;
     }
+    const float width = float(projection.width), height = float(projection.height);
+    const float scale = width / projection.logical_width;
     const float left = float(bounds.x), top = float(bounds.y);
     auto coverage = ScaleAndClampClip(scale, width, height,
         left, top, left + float(bounds.width), top + float(bounds.height));

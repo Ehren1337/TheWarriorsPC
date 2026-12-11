@@ -150,7 +150,7 @@ struct D3D12TextureTransfer {
     }
 
     ImageRows ReadPacked(ID3D12Resource& readback, std::vector<uint8_t>& out,
-                         const PaletteChannels* palette = nullptr) const {
+                         const PaletteChannels* palette = nullptr, bool rgba_to_bgra = false) const {
         const auto depth = placed.Footprint.Depth;
         const size_t offset = size_t(placed.Offset);
         const D3D12_RANGE range{offset, bytes};
@@ -167,7 +167,9 @@ struct D3D12TextureTransfer {
                 result = ReadCompactPaletteRows(source, *palette, out);
             } else {
                 out.resize(size_t(row_bytes) * rows * depth);
-                if (!CopyImageRows(out, row_bytes, rows, depth, row_bytes, source))
+                const bool copied = rgba_to_bgra ? CopyRgbaReadbackToBgra(out, source)
+                    : CopyImageRows(out, row_bytes, rows, depth, row_bytes, source);
+                if (!copied)
                     throw std::runtime_error("Invalid native image readback footprint");
                 result = {out, row_bytes, row_bytes, rows, depth};
             }

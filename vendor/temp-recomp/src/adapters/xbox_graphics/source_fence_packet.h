@@ -31,10 +31,11 @@ namespace temp_recomp {
 
 // The producer supplies recognized addresses, guest reads and journal access.
 // The SDK decides when an envelope may advance the GPU marker timeline.
-template<uint32_t Version, class Host>
+template<unsigned PacketWords, class Host>
 uint32_t TrySubmitSourceFencePacket(uint32_t at, uint32_t end) {
-    constexpr bool older = Version == 3925;
-    constexpr unsigned packet_words = older ? 6 : 8;
+    static_assert(PacketWords == 6 || PacketWords == 8);
+    constexpr bool older = PacketWords == 6;
+    constexpr unsigned packet_words = PacketWords;
     constexpr unsigned stamp_word = older ? 1 : 3;
     constexpr uint32_t head = older ? 0x41d70 : 0x4a310;
     if (end < at || end - at < packet_words * 4 || Host::ReadWord(at) != head) return 0;

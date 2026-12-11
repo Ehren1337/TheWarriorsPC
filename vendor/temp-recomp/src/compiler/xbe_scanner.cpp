@@ -30,9 +30,11 @@ SOFTWARE.
 #include <toml++/toml.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -45,6 +47,7 @@ SOFTWARE.
 #include <utility>
 #include <vector>
 
+#include "xbe_file.h"
 #include "xbe_image.h"
 #include "../analysis/inline_constant_writer.h"
 #include "../analysis/inline_constant_headers.h"
@@ -104,6 +107,7 @@ struct Sig {
     uint32_t nth = 0;
     uint32_t xtlid = 0;      // .XTLID export id, used when the bytes match nothing
     std::vector<uint32_t> k;    // constants, sorted
+    std::vector<uint32_t> addresses;  // traced address-range operands left out of k
     std::vector<uint32_t> ret;  // stack bytes each ret pops
     uint8_t regs = 0;           // registers read before written, bit per kRegs
     bool shape = false;         // ret and regs are known
@@ -170,10 +174,9 @@ struct Image {
     Image() { ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32); }
 
     bool Load(const fs::path& p) {
-        std::ifstream f(p, std::ios::binary);
         std::string err;
-        if (f && x.Parse(std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), {}), err)) return true;
-        std::fprintf(stderr, "%s: %s\n", p.string().c_str(), f ? err.c_str() : "cannot open");
+        if (xbe::LoadFile(p, x, err)) return true;
+        std::fprintf(stderr, "%s: %s\n", p.string().c_str(), err.c_str());
         return false;
     }
 
@@ -447,7 +450,8 @@ struct Image {
         uint32_t v = uint32_t(v64);
         auto at = IsAddr(v) ? x.SectionAt(v) : nullptr;
         bool text_in_library = c.name != ".text" && at && at->name == ".text";
-        if (v >= kSmall && v < kNegative && (!IsAddr(v) || text_in_library)) s.k.push_back(v);
+        if (v < kSmall || v >= kNegative) return;
+        (!IsAddr(v) || text_in_library ? s.k : s.addresses).push_back(v);
     }
 
     static void AddRet(const ZydisDecodedInstruction& in, Sig& s) {
@@ -492,7 +496,7 @@ struct Image {
                in.mnemonic == ZYDIS_MNEMONIC_INT3 || in.mnemonic == ZYDIS_MNEMONIC_NOP;
     }
 
-    // deep also checks the callees' own callees
+    // deep also checks every level of callees the signature records
     bool CallsMatch(uint32_t va, const Sig& s, bool deep) const {
         auto out = ExternalTargets(va, s.len);
         if (out.size() != s.calls.size()) return false;
@@ -500,7 +504,7 @@ struct Image {
             auto& c = s.calls[i];
             if (!c.len) continue;
             if (Hash(out[i], c.len) != c.hash) return false;
-            if (deep && !c.leaf && !CallsMatch(out[i], c, false)) return false;
+            if (deep && !c.leaf && !CallsMatch(out[i], c, true)) return false;
         }
         return true;
     }
@@ -1090,6 +1094,99 @@ void DropSharedClaims(const Image& img, const std::vector<const Sig*>& v, const 
     }
 }
 
+// XAPI keeps the last error and the running fiber in thread-local words whose offsets each title's linker picks
+// (4, 8 and 0x18 are known). Each complete body is compared as if this title used the offset its signature was made
+// with; every other byte still has to match.
+void AlignThreadLocalWords(Image& img, const SigFile& sf) {
+    constexpr int kAny = -1;
+    using Body = std::vector<int>;
+    auto join = [](std::initializer_list<Body> parts) {
+        Body all;
+        for (auto& part : parts) all.insert(all.end(), part.begin(), part.end());
+        return all;
+    };
+    // movzx eax, fs:[24h]; cmp al, 2; jnb; mov eax, fs:[28h]
+    const Body head{0x64, 0x0F, 0xB6, 0x05, 0x24, 0, 0, 0, 0x3C, 0x02, 0x73, 0x06, 0x64, 0xA1, 0x28, 0, 0, 0};
+    const Body thread{0x64, 0x8B, 0x0D, 4, 0, 0, 0};  // mov ecx, fs:[4]
+    const Body index{0xA1, kAny, kAny, kAny, kAny};   // mov eax, [tls index]
+    const Body block{0x8B, 0x04, 0x81};               // mov eax, [ecx+eax*4]
+    const Body any(4, kAny);
+
+    struct Word {
+        const char* signature;       // the body whose signature tells the offset
+        std::vector<Body> bodies;    // that body first
+        std::vector<std::vector<size_t>> at;  // byte offsets of the displacement in each
+    };
+    const Word words[] = {
+        {"Xapi_SetLastError",
+         {join({head, thread, index, block, {0x8B, 0x4C, 0x24, 0x04, 0x89, 0x88}, any, {0xC2, 4, 0}}),
+          join({head, index, thread, block, {0x8B, 0x80}, any, {0xC3}})},
+         {{39}, {35}}},
+        {"SwitchToFiber",
+         {join({{0x8B, 0x15}, any, thread, {0x8B, 0x44, 0x24, 0x04, 0x55, 0x56, 0x57, 0x53, 0x64, 0xFF, 0x35, 0, 0, 0, 0,
+                 0x8B, 0x14, 0x91, 0x8B, 0x8A}, any, {0x89, 0x61, 0x0C, 0x8B, 0x60, 0x0C, 0x89, 0x82}, any,
+                {0x64, 0x8F, 0x05, 0, 0, 0, 0, 0x5B, 0x5F, 0x5E, 0x5D, 0xC2, 4, 0}})},
+         {{0x21, 0x2D}}},
+    };
+    auto matches = [](const Image::Code& c, size_t at, const Body& body) {
+        if (!c.start[at] || c.b.size() - at < body.size()) return false;
+        for (size_t i = 0; i < body.size(); i++)
+            if (body[i] != kAny && c.b[at + i] != body[i]) return false;
+        return true;
+    };
+    auto place = [](Image::Code& c, size_t at, const std::vector<size_t>& offsets, uint32_t slot) {
+        for (size_t offset : offsets)
+            for (size_t i = 0; i < 4; i++) c.m[at + offset + i] = uint8_t(slot >> (i * 8));
+    };
+    bool changed = false;
+    for (const Word& word : words) {
+        const Body& lead = word.bodies[0];
+        const auto sig = sf.symbols.find(word.signature);
+        if (sig == sf.symbols.end() || sig->second.len != lead.size()) continue;
+        std::optional<uint32_t> slot;
+        for (auto& c : img.code)
+            for (size_t at = 0; at < c.b.size(); at++) {
+                if (!matches(c, at, lead)) continue;
+                const auto original = std::vector<uint16_t>(c.m.begin() + at, c.m.begin() + at + lead.size());
+                for (uint32_t wanted = 0; wanted < 0x1000 && !slot; wanted += 4) {
+                    place(c, at, word.at[0], wanted);
+                    uint64_t hash = 0;
+                    for (size_t i = 0; i < lead.size(); i++) hash = hash * kMul + c.m[at + i] + 1;
+                    if (hash == sig->second.hash) slot = wanted;
+                }
+                if (!slot) std::copy(original.begin(), original.end(), c.m.begin() + at);
+                else place(c, at, word.at[0], *slot);
+            }
+        if (!slot) continue;
+        changed = true;
+        for (size_t other = 1; other < word.bodies.size(); other++)
+            for (auto& c : img.code)
+                for (size_t at = 0; at < c.b.size(); at++)
+                    if (matches(c, at, word.bodies[other])) place(c, at, word.at[other], *slot);
+    }
+    if (changed) img.HashMasks();
+}
+
+// A byte match at an address the image's own .XTLID list gives to other export ids, and not to this row's id, is
+// another function with the same code: the stream's SetEG and SetLFO wrappers compile to the same thunk, and a
+// title that links only SetEG has its id there.
+void DropExportConflicts(const Image& img, const std::vector<const Sig*>& v, const std::vector<std::string>& n,
+                         std::map<std::string, uint32_t>& found, std::vector<std::string>& report) {
+    std::map<uint32_t, std::set<uint32_t>> ids;
+    for (auto& [id, va] : img.Exports())
+        if (id) ids[va].insert(id);
+    for (size_t i = 0; i < v.size(); i++) {
+        auto it = found.find(n[i]);
+        if (it == found.end() || !v[i]->xtlid) continue;
+        auto at = ids.find(it->second);
+        if (at == ids.end() || at->second.count(v[i]->xtlid)) continue;
+        std::string line = "  " + Hex(it->second) + " is .XTLID";
+        for (uint32_t id : at->second) line += " " + Hex(id);
+        report.push_back(line + ", not " + n[i] + "'s " + Hex(v[i]->xtlid) + ", dropped");
+        found.erase(it);
+    }
+}
+
 std::map<std::string, uint32_t> FindByBytes(const Image& img, SigFile& sf, std::vector<std::string>& report) {
     std::vector<const Sig*> v;
     std::vector<std::string> n;
@@ -1103,6 +1200,7 @@ std::map<std::string, uint32_t> FindByBytes(const Image& img, SigFile& sf, std::
     std::map<std::string, uint32_t> found;
     ResolveHits(v, n, hits, found, report);
     DropSharedClaims(img, v, n, found, report);
+    DropExportConflicts(img, v, n, found, report);
     return found;
 }
 
@@ -1314,7 +1412,11 @@ bool ReadAbiVariants(const fs::path& path, const SigFile& reference, AbiVariants
             }
             auto locations = (*table)["abi"].as_array();
             const auto& sig = variant.signature;
-            if (!locations || locations->size() != ArgCount(ref->second) || !sig.len || !sig.hash ||
+            // A viewport entry is no API argument: a stack slot the reviewed library added for the viewport it applies.
+            const auto api_arguments = !locations ? 0 : std::count_if(locations->begin(), locations->end(),
+                [](auto& location) { return location.template value<std::string>() != "viewport"; });
+            if (!locations || size_t(api_arguments) != ArgCount(ref->second) || size_t(api_arguments) + 1 < locations->size() ||
+                !sig.len || !sig.hash ||
                 sig.sec.empty() || !sig.shape || sig.ret.size() != 1 || sig.ret[0] % kSlotBytes) return fail(name);
             uint32_t stack = 0;
             uint8_t registers = 0;
@@ -1322,7 +1424,7 @@ bool ReadAbiVariants(const fs::path& path, const SigFile& reference, AbiVariants
                 auto value = location.value<std::string>();
                 if (!value) return fail(name);
                 if (*value == "unused") { /* Reviewed LTCG argument elision; no input storage. */ }
-                else if (*value == "stack") stack += kSlotBytes;
+                else if (*value == "stack" || *value == "viewport") stack += kSlotBytes;
                 else {
                     int bit = -1;
                     for (int i = 0; i < kRegCount; ++i) if (i != 4 && *value == kRegs[i]) bit = i;
@@ -1387,12 +1489,25 @@ bool ReadAbiVariants(const fs::path& path, const SigFile& reference, AbiVariants
     return true;
 }
 
+// A trace keeps an address-range operand as a constant only when it points into the traced image's .text
+// from a library section, so identical bytes in two titles can list different ones (0xE0000 lies in the
+// .text of Project Gotham Racing but not of its demo launcher). Constants outside that range must match
+// exactly; each reviewed one inside it must still be an operand of the candidate, kept as a constant or not.
+bool SameConstants(const Sig& candidate, std::vector<uint32_t> reviewed) {
+    std::vector<uint32_t> exact, operands = candidate.addresses, wanted, required;
+    for (uint32_t v : candidate.k) (IsAddr(v) ? operands : exact).push_back(v);
+    std::sort(reviewed.begin(), reviewed.end());
+    for (uint32_t v : reviewed) (IsAddr(v) ? required : wanted).push_back(v);
+    std::sort(operands.begin(), operands.end());
+    return exact == wanted && std::includes(operands.begin(), operands.end(), required.begin(), required.end());
+}
+
 bool MatchesAbiVariant(const Image& img, const std::vector<uint32_t>& bounds,
                        uint32_t va, const Sig& candidate, const AbiVariant& variant) {
     auto code = img.CodeAt(va);
     const auto& sig = variant.signature;
     return code && code->name == sig.sec && ExtentBefore(img, *code, va, bounds) == sig.len &&
-        candidate.regs == sig.regs && candidate.ret == sig.ret && candidate.k == sig.k &&
+        candidate.regs == sig.regs && candidate.ret == sig.ret && SameConstants(candidate, sig.k) &&
         img.Hash(va, sig.len) == sig.hash && img.CallsMatch(va, sig, true);
 }
 
@@ -1490,7 +1605,7 @@ std::map<std::string, std::string> CheckConventions(const Image& img, const std:
         const auto candidate=ShapeAt(img,bounds,at->second);
         const auto locations=VerifiedArgumentLocations(img,bounds,at->second,candidate,entries);
         abi[name]="[";
-        const auto count=ArgCount(sf.symbols.at(name));
+        const auto count=locations?locations->size():ArgCount(sf.symbols.at(name));
         for(size_t i=0;i<count;++i){if(i)abi[name]+=", ";abi[name]+="\""+(locations?(*locations)[i]:std::string("?"))+"\"";}
         abi[name]+="]";
         report.push_back("  "+name+" at "+Hex(at->second)+(locations?" mandatory full-body ABI verified":" mandatory ABI unresolved;native binding requires review"));
@@ -1813,11 +1928,12 @@ uint32_t Partitions(const Image& img) {
     return parts;
 }
 
-std::string XbeTable(const fs::path& xbe_path, const xbe::Image& x, uint16_t build, const std::string& name,
+std::string XbeTable(const fs::path& xbe_path, const xbe::Image& x, uint16_t build, bool link_time, const std::string& name,
                      uint32_t parts, const std::vector<std::string>& sections) {
     std::string s = "# Recompiler input for " + xbe_path.filename().string() + ", written by xbe_symbols\n\n[xbe]\n";
     s += "path = \"assets/" + xbe_path.filename().string() + "\"\n";
     s += "title = " + Hex(x.title_id) + "\nentry = " + Hex(x.entry) + "\nxdk = " + std::to_string(build) + "\n";
+    if (link_time) s += "xdk_library = \"ltcg\"\n";
     s += "out = \"generated/" + name + "\"\n";
     s += "partitions = " + std::to_string(parts) + "\n";
     s += "code_sections = [";
@@ -1914,6 +2030,49 @@ bool FindXppGamepadType(const Image& img,const SigFile& sf,
     return true;
 }
 
+// D3D8LTCG is compiled per title: calling conventions, inlining and even the linked functions differ, so the rows of
+// the ordinary library do not describe it. <build>/ltcg holds reviewed complete bodies for the one way such an image is
+// supported, the library keeping its own device record. It is used only where the reviewed Direct3D_CreateDevice
+// matches; every other link time code generated image keeps the ordinary tables.
+bool UseLinkTimeLibrary(const Image& img, const fs::path& dir, SigFile& sf, AbiVariants& variants, bool& used) {
+    constexpr const char* kSection = "D3D";
+    used = false;
+    const auto folder = dir / "ltcg";
+    if (!fs::exists(folder / "signatures.toml") ||
+        std::none_of(img.x.libraries.begin(), img.x.libraries.end(), [](auto& l) { return l.name == "D3D8LTCG"; }))
+        return true;
+    SigFile link;
+    AbiVariants bodies;
+    if (!LoadSigs(folder / "signatures.toml", link) || !ReadAbiVariants(folder / "abi-variants.toml", link, bodies)) return false;
+    const auto create = bodies.find("Direct3D_CreateDevice");
+    if (create == bodies.end()) return true;
+    std::vector<const Sig*> signatures;
+    for (auto& entry : create->second) signatures.push_back(&entry.signature);
+    std::set<uint32_t> addresses;
+    for (auto& group : img.Find(signatures)) addresses.insert(group.begin(), group.end());
+    if (addresses.size() != 1) return true;
+
+    // The names stay known, so the image lists 0 for what the reviewed bodies do not provide.
+    std::set<std::string> dropped;
+    for (auto* rows : {&sf.symbols, &sf.anchors})
+        for (auto& [name, row] : *rows)
+            if (row.sec == kSection) {
+                row = Sig{};
+                dropped.insert(name);
+            }
+    for (auto& name : dropped) variants.erase(name);
+    for (auto& [name, row] : sf.data)
+        if (dropped.count(row.in)) row = DataRef{};
+    for (auto& [name, row] : link.symbols) sf.symbols[name] = row;
+    for (auto& [name, row] : link.anchors) sf.anchors[name] = row;
+    for (auto& [name, row] : link.data) sf.data[name] = row;
+    sf.names.insert(link.names.begin(), link.names.end());
+    for (auto& [name, rows] : bodies) variants[name] = std::move(rows);
+    std::fprintf(stderr, "  using %s for D3D8LTCG\n", folder.string().c_str());
+    used = true;
+    return true;
+}
+
 int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, const std::string& name, const fs::path& command_census) {
     Image img;
     if (!img.Load(xbe_path)) return 1;
@@ -1929,14 +2088,17 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
 
     auto sections = GuessCode(x);
     img.Sweep(sections);
+    AbiVariants variants;
+    bool link_time = false;
+    if (!ReadAbiVariants(dir / "abi-variants.toml", sf, variants) ||
+        !UseLinkTimeLibrary(img, dir, sf, variants, link_time)) return 1;
+    AlignThreadLocalWords(img, sf);
     std::vector<std::string> report;
     std::map<std::string, uint32_t> found = FindByBytes(img, sf, report);
     std::map<std::string, uint32_t> symbols = NameSymbols(img, sf, found, report);
 
     // Reviewed complete bodies and callees establish library identity before
     // shared constants can claim the same start as an unrelated API.
-    AbiVariants variants;
-    if (!ReadAbiVariants(dir / "abi-variants.toml", sf, variants)) return 1;
     std::set<std::string> loose = Loose(symbols, found);  // found, but not by their bytes
     FindAbiVariantSymbols(img, variants, symbols, loose, report);
 
@@ -1966,7 +2128,7 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
     if(!WriteConstantHeaderCensus(img,command_census)){std::fprintf(stderr,"cannot write command census\n");return 1;}
     PrintScan(x, symbols, data, report);
 
-    std::string s = XbeTable(xbe_path, x, build, name, Partitions(img), sections);
+    std::string s = XbeTable(xbe_path, x, build, link_time, name, Partitions(img), sections);
     s += "\n# extra entry points\n[functions]\n";
     s += "\n# functions the host replaces or calls by name, 0 where the image has none\n[symbols]\n" + Table(symbols);
     s += "\n[data]\n" + Table(data);
@@ -1975,6 +2137,8 @@ int Scan(const fs::path& xbe_path, const fs::path& xdk, const fs::path& out, con
     else std::ofstream(out, std::ios::binary) << s;
     return 0;
 }
+
+#include "xbe_pair.inc"
 
 }  // namespace
 
@@ -1993,6 +2157,24 @@ int main(int argc, char** argv) {
     std::string name = opt("--name");
     std::string skip = opt("--skip");
     std::string command_census = opt("--command-census");
+    std::string names = opt("--names");
+    std::string top = opt("--top");
+    std::string sign_config = opt("--sign-config");
+    auto diff = std::find(a.begin(), a.end(), std::string("--diff"));
+    bool show_diff = diff != a.end();
+    if (show_diff) a.erase(diff);
+    if (!a.empty() && a[0] == "--pair" && a.size() == 5) {
+        size_t n = 3;
+        if (!top.empty()) {
+            char* end = nullptr;
+            n = std::strtoul(top.c_str(), &end, 10);
+            if (*end || n < 1 || n > 20) {
+                std::fprintf(stderr, "--top takes 1 to 20\n");
+                return 1;
+            }
+        }
+        return Pair(std::vector<std::string>(a.begin() + 1, a.end()), names, n, show_diff, sign_config);
+    }
     if (!a.empty() && a[0] == "--sign" && a.size() >= 2 && !out.empty()) {
         std::set<std::string> sk;
         for (size_t p = 0; !skip.empty() && p != std::string::npos;) {
@@ -2005,7 +2187,9 @@ int main(int argc, char** argv) {
     if (a.size() != 2) {
         std::fprintf(stderr,
                      "usage: xbe_symbols <game.xbe> <sdk>/xdk [--out config/game.toml] [--name game] [--command-census report.json]\n"
-                     "       xbe_symbols --sign <config.toml>... --out signatures.toml [--skip name,...]\n");
+                     "       xbe_symbols --sign <config.toml>... --out signatures.toml [--skip name,...]\n"
+                     "       xbe_symbols --pair <reference.xbe> <reference game.toml> <target.xbe> <target game.toml>\n"
+                     "                   [--names a,b] [--top n] [--diff] [--sign-config signing.toml]\n");
         return 1;
     }
     return Scan(a[0], a[1], out, name.empty() ? "game" : name, command_census);

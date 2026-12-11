@@ -73,9 +73,25 @@ void D3D12Backend::ImportTarget(const Surface&s,std::shared_ptr<const temp_recom
     device_work_dirty_=true; // The exact import records GPU copies even without a draw.
     auto allocation=Upload(transfer.Bytes(),D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
     transfer.Stage({allocation.cpu, transfer.Bytes()}, *snapshot);
-    Target*target=nullptr;if(slot.it!=targets_.end())target=&slot.it->second;else{
-        if(!CreateTargetResource(shape,s))throw std::runtime_error("Exact target allocation failed");if(!CreateTargetView(shape))throw std::runtime_error("Exact target view allocation failed");
-        shape.data=s.native.identity;shape.bytes=depth?shape.gw*shape.gh*4:GuestPitch(shape.gw)*shape.gh;shape.native_memory=true;shape.epoch=shape.sig=0;++g_perf.targets;target=&targets_.emplace(slot.key,std::move(shape)).first->second;
+    Target* target = nullptr;
+    if (slot.it != targets_.end()) {
+        target = &slot.it->second;
+    } else {
+        if (!CreateTargetResource(shape, s)) throw std::runtime_error("Exact target allocation failed");
+        shape.data = s.native.identity;
+        shape.bytes = depth ? shape.gw * shape.gh * 4 : GuestPitch(shape.gw) * shape.gh;
+        shape.native_memory = true;
+        shape.epoch = shape.sig = 0;
+        const auto [at, inserted] = InsertTarget(slot.key, std::move(shape));
+        if (!inserted) throw std::logic_error("Exact render target already exists");
+        try {
+            if (!CreateTargetView(at->second)) throw std::runtime_error("Exact target view allocation failed");
+        } catch (...) {
+            EraseTarget(at);
+            throw;
+        }
+        ++g_perf.targets;
+        target = &at->second;
     }
     const auto previous=target->state;Transition(target->res.Get(),target->state,D3D12_RESOURCE_STATE_COPY_DEST);
     transfer.RecordUpload(*List(), *target->res.Get(), *allocation.res, allocation.off);

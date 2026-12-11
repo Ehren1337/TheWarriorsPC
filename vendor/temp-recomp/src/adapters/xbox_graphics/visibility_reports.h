@@ -45,7 +45,7 @@ class VisibilityReports {
         std::shared_ptr<gpu::VisibilityResultState>owned;
         SourcePublicationDependency original_publication;
     };
-    std::array<Entry,128>entries_{};
+    std::array<Entry,gpu::kVisibilityReportCapacity>entries_{};
     unsigned first_=0,count_=0;bool active_=false;
     uint64_t issued_=0,retired_=0;
     std::shared_ptr<SourcePublicationProgress>publication_;
@@ -180,6 +180,13 @@ public:
         if(!CanEndUnpublished(target))throw std::invalid_argument("Unpublished visibility scope/capacity/reuse invalid");
         const auto sequence=NextSequence();const auto report=b.EndVisibilityReport();
         entries_[(first_+count_)%entries_.size()]={target,report,sequence};issued_=sequence;++count_;active_=false;return report;
+    }
+    // Wait for the oldest ended report only, then write it and any later ones that are ready. The GPU finishes them
+    // in order, so a title waiting for one result waits no longer than that result needs.
+    template<class Backend,class Publish>void WaitOldest(Backend&b,Publish&&publish){
+        if(!count_)return;
+        DrainThrough(entries_[first_].sequence,b,publish);
+        Poll(b,publish);
     }
     // Retire older queued reports without ending a newer active query.
     template<class Backend,class Publish>void DrainPending(Backend&b,Publish&&publish){

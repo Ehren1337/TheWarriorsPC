@@ -1,9 +1,10 @@
 // Adapted from XboxXBERecomp runtime/kernel/boot.cpp (MIT, Copyright (c) 2026 TGP482).
-// See vendor/xbox-xbe-recomp/LICENSE for the accompanying notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the accompanying notice.
 #include "kernel_lifecycle.h"
 
 #include "core/log.h"
 #include "filesystem_services.h"
+#include "kernel_boot_data.h"
 #include "kernel_launch_state.h"
 #include "shutdown_state.h"
 
@@ -17,21 +18,18 @@
 #endif
 
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <utility>
+
+#include "disc_image_paths.h"
 
 namespace kernel {
 
 const char* ImageExe(std::string xbe_path) {
-    for (char& c : xbe_path) c = char(std::tolower(uint8_t(c)));
-    for (auto& [xbe, exe] : GetKernelLifecycleServices().images) {
-        size_t n = std::strlen(xbe);
-        if (xbe_path.size() >= n && xbe_path.compare(xbe_path.size() - n, n, xbe) == 0 &&
-            (xbe_path.size() == n || xbe_path[xbe_path.size() - n - 1] == '\\' || xbe_path[xbe_path.size() - n - 1] == ';'))
-            return exe;
-    }
-    return nullptr;
+    return temp_recomp::LaunchImageExe(std::move(xbe_path), GetKernelLifecycleServices().images);
 }
 
 std::wstring HandoverEvent(unsigned long process) {
@@ -42,14 +40,22 @@ std::wstring HandoverEvent(unsigned long process) {
 #endif
 }
 
-void Relaunch(const char* exe, std::string_view page) {
-    temp_recomp::RequestReset();
-    logx::Flush();
+namespace {
+
+// Hands over to exe and ends this process; page is its launch data, empty for none.
+[[noreturn]] void ReplaceProcess(const char* exe, std::string_view page) {
 #ifdef _WIN32
     try {
         const auto host = GetKernelLifecycleServices();
+        const auto start = std::chrono::steady_clock::now();
         const auto result = temp_recomp::RelaunchWindowsImage(
-            std::wstring(exe, exe + std::strlen(exe)), host.game_name, page, host.release_ports);
+            std::wstring(exe, exe + std::strlen(exe)), host.game_name, page, host.release_ports,
+            host.window ? host.window() : nullptr);
+        // from the start of the new instance until its window shows its first frames
+        if (result.state == temp_recomp::RelaunchState::Ready)
+            LOGR("relaunch: %s.exe took over after %lld ms", exe,
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - start).count()));
         if (result.state == temp_recomp::RelaunchState::Failed) {
             LOGE("relaunch: %s for %s.exe failed (%lu)", result.operation, exe, result.error);
             Shutdown(1);
@@ -60,6 +66,7 @@ void Relaunch(const char* exe, std::string_view page) {
         LOGE("relaunch: %s.exe: %s", exe, failure.what());
         Shutdown(1);
     }
+    StopKernelClock();
     logx::Flush();
     std::_Exit(0);
 #else
@@ -69,7 +76,7 @@ void Relaunch(const char* exe, std::string_view page) {
     std::string path(self, size_t(n));
     path = path.substr(0, path.find_last_of('/') + 1) + exe;
     try {
-        temp_recomp::ReplaceFileContents(g_launch_file, page);
+        if (!page.empty()) temp_recomp::ReplaceFileContents(g_launch_file, page);
     } catch (const std::runtime_error& failure) {
         LOGE("relaunch: could not save launch data in %s: %s", g_launch_file.c_str(), failure.what());
         Shutdown(1);
@@ -80,15 +87,33 @@ void Relaunch(const char* exe, std::string_view page) {
 #endif
 }
 
+}  // namespace
+
+void Relaunch(const char* exe, std::string_view page) {
+    temp_recomp::RequestReset();
+    WritePersistedDisplay();
+    logx::Flush();
+    ReplaceProcess(exe, page);
+}
+
+void Restart(const char* exe) {
+    LOGI("restart: %s.exe starts over", exe);
+    temp_recomp::RequestReset();
+    logx::Flush();
+    ReplaceProcess(exe, {});
+}
+
 void Shutdown(int code) {
     temp_recomp::RequestShutdown(); // publish before canceling any in-flight native work
     const auto host = GetKernelLifecycleServices();
+    if (host.stop_input_polling) host.stop_input_polling();
     host.stop_gpu_callbacks();
     host.stop_shader_preparation();
     if (code == 0 && host.maintain_shader_archive) {
         const auto archived = host.maintain_shader_archive();
         LOGR("native shader archive: folded %u entries", archived);
     }
+    StopKernelClock();
     ReportChunkStorage();
     LOGR("Exit (%d)", code);
     logx::Flush();

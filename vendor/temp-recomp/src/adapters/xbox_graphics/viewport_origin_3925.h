@@ -27,6 +27,7 @@ SOFTWARE.
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 namespace xdk {
 // 3925 emits a screen origin in NV097_SET_VIEWPORT_OFFSET even for its
@@ -43,13 +44,21 @@ public:
   if(!std::isfinite(value))throw std::invalid_argument("Nonfinite older viewport origin");
   const unsigned axis=(method-0xa20)/4;offset_[axis]=value;mask_|=1u<<axis;
  }
- std::array<float,2> Fixed(const gpu::Viewport&viewport,float super_x,float super_y)const{
+ std::array<float,2> Fixed(const gpu::Viewport&viewport)const{
   if(mask_!=3)return {};
-  if(!std::isfinite(super_x)||!std::isfinite(super_y)||super_x<=0||super_y<=0)
-   throw std::invalid_argument("Invalid older viewport source sampling scale");
-  // Native viewport placement already includes X/Y. Source supersampling is
-  // separate from the native backend's chosen rendering resolution.
-  return {offset_[0]/super_x-float(viewport.x),offset_[1]/super_y-float(viewport.y)};
+  // Native viewport placement already includes X/Y.
+  return {offset_[0]-float(viewport.x),offset_[1]-float(viewport.y)};
  }
 };
+// The library's viewport record counts pixels of the picture. Its supersampled
+// targets are larger surfaces without hardware samples: every command it emits
+// is scaled, and so is the native viewport.
+inline gpu::Viewport TargetViewport3925(const std::array<uint32_t,6>&record,float super_x,float super_y){
+ if(!super_x&&!super_y)super_x=super_y=1; // Not yet set by the first SetRenderTarget.
+ if(!(super_x>0&&super_x<=8&&super_y>0&&super_y<=8))
+  throw std::invalid_argument("Invalid older viewport source sampling scale");
+ const auto scaled=[](uint32_t pixels,float scale){return uint32_t(double(pixels)*scale+.5);};
+ return {scaled(record[0],super_x),scaled(record[1],super_y),scaled(record[2],super_x),scaled(record[3],super_y),
+         std::bit_cast<float>(record[4]),std::bit_cast<float>(record[5])};
+}
 }

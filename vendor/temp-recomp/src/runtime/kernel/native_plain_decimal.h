@@ -27,6 +27,7 @@ SOFTWARE.
 #include "../core/log.h"
 #include "../guest_stack_access.h"
 #include "../guest_backing_lease.h"
+#include "../guest_memory_layout.h"
 #include "../decimal_page_plan.h"
 #include "../plain_decimal64.h"
 
@@ -83,33 +84,53 @@ inline bool FixedTablesMatch(const uint8_t* base, const PlainDecimalImage& image
     return _mm_movemask_epi8(_mm_cmpeq_epi8(difference, _mm_setzero_si128())) == 0xffff;
 }
 
-template<size_t N>
-inline bool Matches(const mem::BackingLease& lease, const uint8_t* base, uint32_t address,
-                    const std::array<uint8_t,N>& expected) {
-    return lease.Contains(address,N) && !std::memcmp(base + address,expected.data(),N);
-}
-
 template<const PlainDecimalImage* Fixed>
 inline std::optional<uint64_t> ReadOwnedPlainDecimal(X86Context& ctx, uint8_t* base,
-        const PlainDecimalImage& image, uint32_t return_address, uint32_t& out, uint32_t& size) {
-    if (ctx.df) return std::nullopt;
-    const auto stack = GetOwnedGuestStack(ctx, base);
-    if (!stack) return std::nullopt;
+        const PlainDecimalImage& image, uint32_t return_address, GuestStackRange stack,
+        const mem::BackingLease& lease, uint32_t& out, uint32_t& size) {
     constexpr uint32_t scratch = 512;
+    constexpr uint32_t arguments = 16;
     const auto [low, high] = stack;
-    if (ctx.esp < uint64_t(low) + scratch || uint64_t(ctx.esp) + 16 > high ||
-        X86_MEM32(ctx.esp) != return_address) return std::nullopt;
-    out = X86_MEM32(ctx.esp+4);
-    const uint32_t input = X86_MEM32(ctx.esp+8);
-    size = X86_MEM32(ctx.esp+12);
+    const uint32_t sp = ctx.esp;
+    if (sp < uint64_t(low) + scratch || uint64_t(sp) + arguments > high) return std::nullopt;
+
+    const bool default_protection = lease.PrivatePagesHaveDefaultProtection();
+    const auto admit = [&](uint32_t address, uint32_t bytes, bool write) {
+        return default_protection ? lease.Contains(address, bytes)
+                                  : lease.AllowsCommittedPrivate(address, bytes, write);
+    };
+    // The original CRT writes scratch and reads these arguments. Leave guard
+    // and access faults to the original path before loading any stack words.
+    if (default_protection) {
+        if (!lease.Contains(sp - scratch, scratch + arguments)) return std::nullopt;
+    } else if (!admit(sp - scratch, scratch, true) || !admit(sp, arguments, false)) {
+        return std::nullopt;
+    }
+    if (X86_MEM32(sp) != return_address) return std::nullopt;
+    out = X86_MEM32(sp + 4);
+    const uint32_t input = X86_MEM32(sp + 8);
+    size = X86_MEM32(sp + 12);
     const uint64_t output_end = uint64_t(out)+24;
     const uint64_t input_end = uint64_t(input)+size+1;
-    if (!size || size > 17 || out < ctx.esp+16 || input < ctx.esp+16 ||
+    if (!size || size > 17 || out < sp + arguments || input < sp + arguments ||
         output_end > high || input_end > high || (input < output_end && out < input_end)) return std::nullopt;
+    if (default_protection) {
+        // Both operands follow the argument words. An operand that ends on
+        // their last page was already admitted with the frame.
+        const auto covered_end = (uint64_t(sp + arguments - 1) / mem::kPage + 1) * mem::kPage;
+        if ((input_end > covered_end && !lease.Contains(input, size + 1)) ||
+            (output_end > covered_end && !lease.Contains(out, 24))) return std::nullopt;
+    } else if (!admit(input, size + 1, false) || !admit(out, 24, true)) {
+        return std::nullopt;
+    }
+    if (base[input + size]) return std::nullopt;
 
-    const mem::BackingLease lease;
-    if (!lease.Contains(ctx.esp-scratch,scratch+16) || !lease.Contains(input,size+1) ||
-        !lease.Contains(out,24) || base[input+size]) return std::nullopt;
+    // Table addresses refer to private XBE pages. A default private-page policy
+    // does not prove permissions for a physical alias or other mapping.
+    const auto readable_image = [&](uint32_t address, uint32_t bytes) {
+        return address >= mem::kUserLow && uint64_t(address) + bytes <= mem::kUserHigh &&
+               admit(address, bytes, false);
+    };
     if constexpr (Fixed != nullptr) {
         using temp_recomp::GuestSpan;
         constexpr auto plan = temp_recomp::PlanGuestPages(std::array{
@@ -119,20 +140,35 @@ inline std::optional<uint64_t> ReadOwnedPlainDecimal(X86Context& ctx, uint8_t* b
             GuestSpan{Fixed->positive, Fixed->positive_bytes.size()},
             GuestSpan{Fixed->negative, Fixed->negative_bytes.size()},
             GuestSpan{Fixed->jump, Fixed->jump_bytes.size()}});
-        if (&image != Fixed || !temp_recomp::VerifyGuestPages<plan>(lease)) return std::nullopt;
-    } else if (!lease.Contains(image.ctype,4) || !lease.Contains(image.locale,5)) {
+        constexpr bool private_pages = [](const auto& pages) {
+            for (size_t i = 0; i < pages.used; ++i)
+                if (pages.pages[i] < mem::kUserLow || pages.pages[i] >= mem::kUserHigh) return false;
+            return pages.valid;
+        }(plan);
+        if (&image != Fixed || !private_pages) return std::nullopt;
+        if (default_protection) {
+            if (!temp_recomp::VerifyGuestPages<plan>(lease)) return std::nullopt;
+        } else {
+            for (size_t i = 0; i < plan.used; ++i)
+                if (!lease.AllowsCommittedPrivate(plan.pages[i], 1, false)) return std::nullopt;
+        }
+    } else if (!readable_image(image.ctype, 4) || !readable_image(image.locale, 5) ||
+               !readable_image(image.point, 1)) {
         return std::nullopt;
     }
     if (X86_MEM32(image.locale) > 1 || X86_MEM8(image.point) != '.' ||
         X86_MEM32(image.ctype) != image.classification) return std::nullopt;
     if constexpr (Fixed != nullptr) {
         if (!FixedTablesMatch(base, image)) return std::nullopt;
-    } else if (!Matches(lease,base,image.classification,image.classification_bytes) ||
-               !Matches(lease,base,image.format,image.format_bytes) ||
-               !Matches(lease,base,image.positive,image.positive_bytes) ||
-               !Matches(lease,base,image.negative,image.negative_bytes) ||
-               !Matches(lease,base,image.jump,image.jump_bytes)) {
-        return std::nullopt;
+    } else {
+        const auto matches = [&](uint32_t address, const auto& expected) {
+            return readable_image(address, static_cast<uint32_t>(expected.size())) &&
+                   !std::memcmp(base + address, expected.data(), expected.size());
+        };
+        if (!matches(image.classification, image.classification_bytes) ||
+            !matches(image.format, image.format_bytes) || !matches(image.positive, image.positive_bytes) ||
+            !matches(image.negative, image.negative_bytes) || !matches(image.jump, image.jump_bytes))
+            return std::nullopt;
     }
     return temp_recomp::ParsePlainDecimal64({reinterpret_cast<const char*>(base+input),size});
 }
@@ -141,16 +177,23 @@ inline std::optional<uint64_t> ReadOwnedPlainDecimal(X86Context& ctx, uint8_t* b
 template<const PlainDecimalImage* Fixed = nullptr>
 inline bool TryNativePlainDecimal(X86Context& ctx, uint8_t* base, const PlainDecimalImage& image,
                                   uint32_t return_address) {
-    uint32_t out, size;
-    const auto bits = plain_decimal_detail::ReadOwnedPlainDecimal<Fixed>(ctx,base,image,return_address,out,size);
-    if (!bits) return false;
-    X86_MEM32(out) = 0;
-    X86_MEM32(out+4) = size;
-    std::memcpy(base+out+16,&*bits,sizeof(*bits));
-    ctx.eax = out;
-    ctx.ecx = uint32_t(*bits >> 32);
-    ctx.edx = uint32_t(*bits);
-    ctx.esp += 4;
+    if (ctx.df) return false;
+    const auto stack = GetOwnedGuestStack(ctx, base);
+    if (!stack) return false;
+    {
+        const mem::BackingLease lease;
+        uint32_t out, size;
+        const auto bits = plain_decimal_detail::ReadOwnedPlainDecimal<Fixed>(
+            ctx, base, image, return_address, stack, lease, out, size);
+        if (!bits) return false;
+        X86_MEM32(out) = 0;
+        X86_MEM32(out+4) = size;
+        std::memcpy(base+out+16,&*bits,sizeof(*bits));
+        ctx.eax = out;
+        ctx.ecx = uint32_t(*bits >> 32);
+        ctx.edx = uint32_t(*bits);
+        ctx.esp += 4;
+    }
     [[maybe_unused]] static const bool reported = [] {
         LOGR("native plain decimal: parsed a stack-owned CRT token");
         return true;

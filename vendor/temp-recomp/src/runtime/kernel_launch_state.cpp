@@ -1,5 +1,5 @@
 // Adapted from XboxXBERecomp runtime/kernel/boot.cpp (MIT, Copyright (c) 2026 TGP482).
-// See vendor/xbox-xbe-recomp/LICENSE for the accompanying notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the accompanying notice.
 #include "kernel_launch_state.h"
 
 #include "core/host_memory_writes.h"
@@ -20,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace kernel {
 
@@ -124,12 +125,24 @@ bool RestoreGuestLaunchState(const std::string& data_directory) {
     return true;
 }
 
+// Titles call PersistDisplay more than once (DOAX at every screen change), so the copy stays in memory and reaches
+// the disk only when a quick reboot happens (WritePersistedDisplay). The buffer is reused while the size holds.
+namespace {
+std::vector<char> g_display;
+}
+
 void SavePersistedDisplay(uint32_t common, uint32_t format, uint32_t size, const void* pixels, uint32_t bytes) {
+    const uint32_t head[7] = {temp_recomp::PersistedDisplayMagic, common, format, size, bytes, g_mark, uint32_t(g_picture.size())};
+    g_display.resize(sizeof head + bytes + g_picture.size());
+    std::memcpy(g_display.data(), head, sizeof head);
+    std::memcpy(g_display.data() + sizeof head, pixels, bytes);
+    std::memcpy(g_display.data() + sizeof head + bytes, g_picture.data(), g_picture.size());
+}
+
+void WritePersistedDisplay() {
+    if (g_display.empty()) return;
     if (FILE* f = std::fopen(PersistFile().c_str(), "wb")) {
-        uint32_t head[7] = {temp_recomp::PersistedDisplayMagic, common, format, size, bytes, g_mark, uint32_t(g_picture.size())};
-        std::fwrite(head, sizeof head, 1, f);
-        std::fwrite(pixels, 1, bytes, f);
-        std::fwrite(g_picture.data(), 1, g_picture.size(), f);
+        std::fwrite(g_display.data(), 1, g_display.size(), f);
         std::fclose(f);
     }
 }

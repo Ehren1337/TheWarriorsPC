@@ -27,6 +27,11 @@ SOFTWARE.
 #include <bit>
 #include <cstring>
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 namespace crypto {
 namespace {
 
@@ -47,24 +52,96 @@ void Block(Sha& s, const uint8_t* p) {
         words[i] = std::rotl(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
     }
     uint32_t a = s.h[0], b = s.h[1], c = s.h[2], d = s.h[3], e = s.h[4];
-    for (int i = 0; i < 80; ++i) {
-        uint32_t f, k;
-        if (i < 20) f = (b & c) | (~b & d), k = 0x5A827999;
-        else if (i < 40) f = b ^ c ^ d, k = 0x6ED9EBA1;
-        else if (i < 60) f = (b & c) | (b & d) | (c & d), k = 0x8F1BBCDC;
-        else f = b ^ c ^ d, k = 0xCA62C1D6;
-        const uint32_t next = std::rotl(a, 5) + f + e + k + words[i];
-        e = d;
-        d = c;
-        c = std::rotl(b, 30);
-        b = a;
-        a = next;
-    }
+    const auto rounds = [&](int first, uint32_t constant, auto mix) {
+        for (int i = first; i < first + 20; ++i) {
+            const uint32_t next = std::rotl(a, 5) + mix(b, c, d) + e + constant + words[i];
+            e = d;
+            d = c;
+            c = std::rotl(b, 30);
+            b = a;
+            a = next;
+        }
+    };
+    const auto parity = [](uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; };
+    rounds(0, 0x5A827999, [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (~x & z); });
+    rounds(20, 0x6ED9EBA1, parity);
+    rounds(40, 0x8F1BBCDC, [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (x & z) | (y & z); });
+    rounds(60, 0xCA62C1D6, parity);
     s.h[0] += a;
     s.h[1] += b;
     s.h[2] += c;
     s.h[3] += d;
     s.h[4] += e;
+}
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+bool HasShaInstructions() noexcept {
+    static const bool available = [] {
+        unsigned eax, ebx, ecx, edx;
+        return __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_SSSE3) &&
+            __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_SHA);
+    }();
+    return available;
+}
+
+template<unsigned phase>
+[[gnu::target("sha,ssse3"), gnu::always_inline]]
+inline void HardwareRounds(__m128i& state, __m128i& previous, __m128i (&words)[4]) {
+    for (unsigned group = phase * 5; group < (phase + 1) * 5; ++group) {
+        const unsigned i = group % 4;
+        if (group >= 4) {
+            // Generate four new schedule words from the rolling sixteen-word window.
+            const auto adjacent = _mm_sha1msg1_epu32(words[i], words[(i + 1) % 4]);
+            const auto middle = _mm_xor_si128(adjacent, words[(i + 2) % 4]);
+            words[i] = _mm_sha1msg2_epu32(middle, words[(i + 3) % 4]);
+        }
+        // After the first group, E is derived from A four rounds earlier.
+        const auto message = group == 0 ? _mm_add_epi32(previous, words[i])
+                                        : _mm_sha1nexte_epu32(previous, words[i]);
+        previous = state;
+        state = _mm_sha1rnds4_epu32(state, message, phase);
+    }
+}
+
+[[gnu::target("sha,ssse3"), gnu::noinline]]
+void CompressWithInstructions(Sha& state, const uint8_t* data, size_t bytes) {
+    // The instructions hold A and the first message word in the high lane.
+    constexpr int reverse_words = _MM_SHUFFLE(0, 1, 2, 3);
+    const auto reverse_bytes = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    __m128i stored;
+    std::memcpy(&stored, state.h, sizeof(stored));
+    auto abcd = _mm_shuffle_epi32(stored, reverse_words);
+    auto e = _mm_set_epi32(static_cast<int32_t>(state.h[4]), 0, 0, 0);
+    for (size_t offset = 0; offset < bytes; offset += sizeof(Sha::buf)) {
+        const auto saved_abcd = abcd;
+        auto previous = e;
+        __m128i words[4];
+        for (unsigned i = 0; i < 4; ++i) {
+            __m128i input;
+            std::memcpy(&input, data + offset + i * sizeof(input), sizeof(input));
+            words[i] = _mm_shuffle_epi8(input, reverse_bytes);
+        }
+        HardwareRounds<0>(abcd, previous, words);
+        HardwareRounds<1>(abcd, previous, words);
+        HardwareRounds<2>(abcd, previous, words);
+        HardwareRounds<3>(abcd, previous, words);
+        abcd = _mm_add_epi32(abcd, saved_abcd);
+        e = _mm_sha1nexte_epu32(previous, e);
+    }
+    stored = _mm_shuffle_epi32(abcd, reverse_words);
+    std::memcpy(state.h, &stored, sizeof(stored));
+    state.h[4] = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(e, 12)));
+}
+#endif
+
+void Compress(Sha& state, const uint8_t* data, size_t bytes) {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (HasShaInstructions()) {
+        CompressWithInstructions(state, data, bytes);
+        return;
+    }
+#endif
+    for (size_t offset = 0; offset < bytes; offset += sizeof(Sha::buf)) Block(state, data + offset);
 }
 
 void Update(Sha& state, const uint8_t* data, size_t len) {
@@ -75,13 +152,13 @@ void Update(Sha& state, const uint8_t* data, size_t len) {
         const size_t head = std::min(block - used, len);
         std::memcpy(state.buf + used, data, head);
         if (head < block - used) return;
-        Block(state, state.buf);
+        Compress(state, state.buf, block);
         data += head;
         len -= head;
     }
     const size_t full = len - len % block;
     if (full) {
-        for (size_t offset = 0; offset < full; offset += block) Block(state, data + offset);
+        Compress(state, data, full);
         // The last complete block stays in the guest-visible context, including
         // bytes beyond a following partial block.
         std::memcpy(state.buf, data + full - block, block);

@@ -14,16 +14,10 @@ class PhysicalWriteObservation final:public HostWriteService {
     std::array<uintptr_t,2>aliases_;
     size_t bytes_;
     const bool reuse_;
-    const bool interior_compare_=reuse_&&InteriorCompareEnabled();
+    const bool interior_compare_=reuse_;
     struct InteriorStats {
         std::atomic<uint64_t> attempts{0}, matches{0}, differences{0}, compared{0}, skipped{0}, certificates{0};
     } interior_stats_;
-    static bool InteriorCompareEnabled() {
-        const char* value=std::getenv("TEMP_RECOMP_PHYSICAL_INTERIOR_COMPARE");
-        if(!value||!std::strcmp(value,"1"))return true;
-        if(!std::strcmp(value,"0"))return false;
-        throw std::invalid_argument("TEMP_RECOMP_PHYSICAL_INTERIOR_COMPARE must be 0 or 1");
-    }
     const bool reporting_=std::getenv("TEMP_RECOMP_PHYSICAL_WRITE_OBSERVATION")||std::getenv("TEMP_RECOMP_PHYSICAL_WRITE_REUSE")||(std::getenv("XBE_PERF")&&!std::strcmp(std::getenv("XBE_PERF"),"1"));
     MappedWriteEpochs pages_;
     std::atomic<uint64_t>comparisons_{0},compared_bytes_{0},predicted_{0},predicted_bytes_{0},deferred_{0},untracked_{0},misses_{0};
@@ -220,7 +214,7 @@ public:
     std::shared_ptr<const SourceVersionProof> CaptureSourceVersion(const void*current,size_t bytes,void(*capture)(void*),void*context)override{
         if(!reuse_||!Contains(current,bytes)){capture(context);return{};}
         const bool pool=interior_compare_&&bytes>=32768&&bytes<=384*1024&&
-                        pages_.HasUnalignedBoundary(current,bytes)&&SnapshotCaptureScope::Enabled();
+                        pages_.HasUnalignedBoundary(current,bytes);
         bool cooled=false;
         auto ticket=pages_.ObserveStable(current,bytes,[&]{
             if(cooled){

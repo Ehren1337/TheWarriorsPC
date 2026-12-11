@@ -106,8 +106,9 @@ inline double AudioPitchStep(int32_t pitch) {
     return std::exp2(double(std::clamp(pitch, -32767, 8191)) / 4096.0);
 }
 
+// route_bin: the bin a routed voice sends to its owner through, -1 when it is not routed
 template<class BinGain>
-void AudioSpeakerLevels(uint32_t channels, std::span<const uint8_t> bins, bool routed,
+void AudioSpeakerLevels(uint32_t channels, std::span<const uint8_t> bins, int route_bin,
                         BinGain gain_for, float gains[2][2]) {
     // A hardware voice owns two channels in a contiguous run of slots.
     const uint32_t count = static_cast<uint32_t>(bins.size());
@@ -120,7 +121,7 @@ void AudioSpeakerLevels(uint32_t channels, std::span<const uint8_t> bins, bool r
         gains[channel][0] = gains[channel][1] = 0.0f;
         for (uint32_t slot = channel; channel < channels && slot < per_voice && slot < count; slot += step) {
             const auto bin = bins[slot];
-            if (routed && bin == 31) continue;
+            if (bin == route_bin) continue;
             if (speakers && (bin == 3 || bin > 9)) continue;
             const float gain = gain_for(bin) * (bin == 2 ? 0.707f : 1.0f);
             if (!speakers || bin == 2 || !(bin & 1)) gains[channel][0] = std::max(gains[channel][0], gain);
@@ -130,12 +131,12 @@ void AudioSpeakerLevels(uint32_t channels, std::span<const uint8_t> bins, bool r
 }
 
 template<class BinGain>
-void AudioMixBusLevels(uint32_t channels, std::span<const uint8_t> bins,
+void AudioMixBusLevels(uint32_t channels, std::span<const uint8_t> bins, unsigned route_bin,
                        BinGain gain_for, float gains[2]) {
     const unsigned step = channels == 1 ? 1 : 2;
     for (unsigned channel = 0; channel < std::min(channels, 2u); ++channel)
         for (unsigned slot = channel; slot < bins.size(); slot += step)
-            if (bins[slot] == 31) gains[channel] += gain_for(31);
+            if (bins[slot] == route_bin) gains[channel] += gain_for(route_bin);
 }
 
 inline void ApplyAudioSpatialLevels(bool listener_relative, std::span<const float,3> position,

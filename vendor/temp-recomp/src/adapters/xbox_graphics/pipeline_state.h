@@ -75,6 +75,8 @@ inline gpu::PipelineState DecodePipeline(const PipelineKey& k) {
     case 0x800B:p.blend_operation=gpu::BlendOperation::ReverseSubtract;break;
     case 0x8007:p.blend_operation=gpu::BlendOperation::Min;break;
     case 0x8008:p.blend_operation=gpu::BlendOperation::Max;break;
+    case 0xF005:p.blend_operation=gpu::BlendOperation::ReverseSubtractSigned;break;
+    case 0xF006:p.blend_operation=gpu::BlendOperation::AddSigned;break;
     default:break;
     }
     auto cw=k[4];p.color_write_mask=((cw>>16)&1)|((cw>>8)&1)<<1|(cw&1)<<2|((cw>>24)&1)<<3;

@@ -25,6 +25,7 @@ SOFTWARE.
 #include "xbox_vertex_shader_hlsl.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace gpu {
 
@@ -32,7 +33,13 @@ using namespace shader_source;
 
 // D3D's fixed function vertex pipeline: transform, lighting in view space, texture coordinate generation and transforms
 std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode, const FixedKey& f) {
+    const uint32_t blend = pretransformed ? 0 : FixedVertexBlend(f);
+    if (blend > 6) throw std::invalid_argument("Unsupported fixed function vertex blend mode");
     std::string s = Common();
+    // Only blending shaders declare the suffix, so every other shader's text, key and upload stay as they were.
+    if (blend)
+        s.insert(s.rfind("};"), "    float4 native_eye;\n    float4 native_f24;\n    float4x4 wvb[3];\n"
+                                "    float4x4 wvnb[3];\n    float4x4 pv;\n");
     s += kVsHelpers;
     s += VsInputs(regs, decode);
     s += kVsPrologue;
@@ -42,6 +49,27 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    float4 rhw = " + v(0, "float4(0,0,0,1)") + ";\n";
         s += "    float w = rhw.w == 0 ? 1 : 1 / rhw.w;\n";
         s += "    oPos = float4(rhw.xy, rhw.z / surf.z, w);\n";
+    } else if (blend) {
+        // Each matrix moves the vertex and its normal into view space, weighted by the blend weights (register 1)
+        const uint32_t matrices = (blend + 3) / 2;
+        const bool remainder = blend & 1;
+        s += "    float4 ip = float4(" + v(0, "float4(0,0,0,1)") + ".xyz, 1);\n";
+        s += "    float4 in4 = float4(" + v(2, "float4(0,0,0,0)") + ".xyz, 0);\n";
+        s += "    float4 bw = " + v(1, "float4(0,0,0,0)") + ";\n";
+        s += "    float4 ep = 0;\n    float3 vn = 0;\n";
+        if (remainder) s += "    float rest = 1;\n";
+        for (uint32_t m = 0; m < matrices; m++) {
+            std::string weight = F("bw.%c", "xyzw"[m]);
+            if (remainder && m + 1 == matrices) weight = "rest";
+            else if (remainder) s += F("    rest -= bw.%c;\n", "xyzw"[m]);
+            const std::string position = m ? F("wvb[%u]", m - 1) : std::string("wv");
+            const std::string normal = m ? F("wvnb[%u]", m - 1) : std::string("wvn");
+            s += "    ep += mul(ip, " + position + ") * " + weight + ";\n";
+            s += "    vn += mul(in4, " + normal + ").xyz * " + weight + ";\n";
+        }
+        s += "    float4 cp = mul(ep, pv);\n";
+        s += "    float3 vp = ep.xyz;\n";
+        if (f.light & 8) s += "    vn = dot(vn, vn) > 0 ? normalize(vn) : vn;\n";
     } else {
         s += "    float4 ip = float4(" + v(0, "float4(0,0,0,1)") + ".xyz, 1);\n";
         s += "    float4 cp = mul(ip, wvp);\n";

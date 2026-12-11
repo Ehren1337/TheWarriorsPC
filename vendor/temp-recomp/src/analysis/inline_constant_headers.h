@@ -32,16 +32,19 @@ inline std::optional<InlineConstantHeader> RecognizeInlineConstantHeader(
     // Scheduling may interleave ordinary work with the header expression.
     // Observe only a bounded local def/use chain; never skip a write to any
     // alias of its register. All instructions still execute in generated code.
-    uint32_t offset=first.length,skipped=0;bool added=false;
+    uint32_t offset=first.length,skipped=0;bool combined=false;
     for(unsigned step=0;step<6 && offset<32;++step){
         ZydisDecodedInstruction in;ZydisDecodedOperand op[ZYDIS_MAX_OPERAND_COUNT];
         if(!decode(offset,in,op)||offset+in.length>32)return {};
-        if(!added && in.mnemonic==ZYDIS_MNEMONIC_ADD && in.operand_count_visible==2 &&
+        // The shift clears all bits in the method field. ADD and OR then
+        // produce the same header, while the original instructions set flags.
+        if(!combined && (in.mnemonic==ZYDIS_MNEMONIC_ADD || in.mnemonic==ZYDIS_MNEMONIC_OR) &&
+           in.operand_count_visible==2 &&
            op[0].type==ZYDIS_OPERAND_TYPE_REGISTER && op[0].size==32 && op[0].reg.value==reg &&
            op[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op[1].imm.value.u==0xb80){
-            added=true;offset+=in.length;continue;
+            combined=true;offset+=in.length;continue;
         }
-        if(added && in.mnemonic==ZYDIS_MNEMONIC_MOV && in.operand_count_visible==2 &&
+        if(combined && in.mnemonic==ZYDIS_MNEMONIC_MOV && in.operand_count_visible==2 &&
            destination(op[0]) && op[1].type==ZYDIS_OPERAND_TYPE_REGISTER && op[1].size==32 && op[1].reg.value==reg)
             return InlineConstantHeader{offset+in.length,offset,0,shift-18};
         // These observed scheduler operations have no hidden control transfer.

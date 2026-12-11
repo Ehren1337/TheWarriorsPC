@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 namespace temp_recomp {
-enum class NativeIoKind { Poll,Cache,Framebuffer };
+enum class NativeIoKind { Poll,Cache,Framebuffer,Clock };
 struct NativeIoRegion { NativeIoKind kind; uint32_t begin,end; };
 class NativeDeviceIoRegions {
  const Analysis&a_;
@@ -34,6 +34,14 @@ class NativeDeviceIoRegions {
  }
 public:
  explicit NativeDeviceIoRegions(const Analysis&a):a_(a){
+  // The display driver's clock: no D3D device dependency.
+  constexpr unsigned clock_offsets[]={0,6,12,14,17};
+  for(const auto&[pc,in]:a.insns_){
+   auto prefix=Bytes(pc,2);
+   if(!prefix.empty()&&prefix[0]==0x89&&prefix[1]==0x81&&NativeHdtvClockShape(Bytes(pc,23))&&
+      Closed(pc,pc+23,clock_offsets))
+    regions_.push_back({NativeIoKind::Clock,pc,pc+23});
+  }
   const auto kick=a.cfg.symbols.find("CDevice_KickOff"),device=a.cfg.data.find("D3D_Device");
   const auto version=a.cfg.layout.find("VertexShader_RecordVersion");const auto abi=a.cfg.abi.find("CDevice_KickOff");
   if(kick==a.cfg.symbols.end()||!kick->second||device==a.cfg.data.end()||!device->second||

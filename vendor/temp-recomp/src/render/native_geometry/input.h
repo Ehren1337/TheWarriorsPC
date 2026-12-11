@@ -41,6 +41,9 @@ struct Assembled {
     std::vector<float> vertices;    // converted path: vertex_count * regs * 4
     std::vector<uint32_t> indices;  // converted path, or the list rebuilt for fans, quads and loops
     uint16_t regs = 0;              // input registers present, bit per v register
+    // Written by typed CPU conversion. Carried only with the same normalized
+    // float4 values into an immutable CPU geometry record.
+    uint16_t unit_converted_inputs = 0;
     uint32_t vertex_count = 0;
     Topology topology = Topology::Triangles;
     bool strip = false;             // line or triangle strip, drawn as a strip

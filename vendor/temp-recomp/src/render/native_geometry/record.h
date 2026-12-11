@@ -60,7 +60,10 @@ private:
                 throw std::invalid_argument("Duplicate shared geometry allocation");
             described+=payload.bytes;
         }
-        if(!shared.empty()&&described!=dependency_bytes)throw std::invalid_argument("Incomplete shared geometry payload footprint");
+        // An opaque owner can hold the remaining bytes, which stay private
+        // to this record. Without one, every dependency must be described.
+        if(!shared.empty()&&described!=dependency_bytes&&!dependencies_)
+            throw std::invalid_argument("Incomplete shared geometry payload footprint");
         if(shared.empty())return;
         if(supplied.empty()){owned_shared_=std::make_unique<SharedPayload[]>(shared.size());supplied={owned_shared_.get(),shared.size()};}
         std::copy(shared.begin(),shared.end(),supplied.begin());shared_=supplied;
@@ -187,6 +190,12 @@ private:
                 data = reinterpret_cast<const uint8_t*>(mesh_.vertices.data())+entry.offset;
             else data = mesh_.gathered[unsigned(entry.backing)].data()+entry.offset;
             mesh_.buffers[i]={data,b.bytes,b.stride};
+        }
+        if (source.unit_converted_inputs && !source.native_fetch && !source.decode && source.buffer_count == 1 &&
+            plan[0].backing == converted_buffer && plan[0].offset == 0 && source.buffers[0].bytes == vertex_bytes &&
+            source.buffers[0].stride == std::popcount(source.regs) * 16 &&
+            vertex_bytes == size_t(source.vertex_count) * source.buffers[0].stride) {
+            mesh_.unit_converted_inputs = source.unit_converted_inputs & source.regs;
         }
         if(index_bytes)mesh_.index_src=index_offset!=SIZE_MAX?reinterpret_cast<const uint8_t*>(mesh_.indices.data())+index_offset:borrowed_.get()+borrowed_index;
     }

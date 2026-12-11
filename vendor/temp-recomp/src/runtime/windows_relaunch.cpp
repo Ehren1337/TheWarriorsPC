@@ -52,7 +52,43 @@ RelaunchResult Failure(const char* operation, DWORD error = GetLastError()) {
     return {RelaunchState::Failed, operation, error};
 }
 
+constexpr DWORD HandedWindowFlags = STARTF_USEPOSITION | STARTF_USESIZE | STARTF_USESHOWWINDOW;
+
+// The window's restored rectangle and show state, in the child's STARTUPINFO. The game window is
+// created at a given place, so Windows itself takes no position or size from it.
+void HandWindow(HWND window, STARTUPINFOW& startup) {
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    if (!window || !GetWindowPlacement(window, &placement)) return;
+    const RECT& r = placement.rcNormalPosition;
+    if (r.right <= r.left || r.bottom <= r.top) return;
+    const bool maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
+                           (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED));
+    startup.dwFlags |= HandedWindowFlags;
+    startup.dwX = static_cast<DWORD>(r.left);
+    startup.dwY = static_cast<DWORD>(r.top);
+    startup.dwXSize = static_cast<DWORD>(r.right - r.left);
+    startup.dwYSize = static_cast<DWORD>(r.bottom - r.top);
+    startup.wShowWindow = static_cast<WORD>(maximized ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+}
+
 } // namespace
+
+std::optional<HandedWindow> InheritedWindow() {
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    GetStartupInfoW(&startup);
+    if ((startup.dwFlags & HandedWindowFlags) != HandedWindowFlags || !startup.dwXSize || !startup.dwYSize ||
+        startup.dwXSize > 0x7FFFFFFFu || startup.dwYSize > 0x7FFFFFFFu)
+        return std::nullopt;
+    HandedWindow window;
+    window.left = static_cast<LONG>(startup.dwX);
+    window.top = static_cast<LONG>(startup.dwY);
+    window.right = window.left + static_cast<LONG>(startup.dwXSize);
+    window.bottom = window.top + static_cast<LONG>(startup.dwYSize);
+    window.maximized = startup.wShowWindow == SW_SHOWMAXIMIZED;
+    return window;
+}
 
 std::wstring RelaunchReadyEventName(std::wstring_view game, unsigned long process_id) {
     return L"Local\\" + std::wstring(game) + L"Handover-" + std::to_wstring(process_id);
@@ -84,8 +120,8 @@ InheritedLaunchPage ReadInheritedLaunchPage(std::array<uint8_t, LaunchPageBytes>
 }
 
 RelaunchResult RelaunchWindowsImage(std::wstring_view image, std::wstring_view game,
-                                   std::string_view page, void (*release_ports)()) {
-    if (page.size() != LaunchPageBytes) return Failure("validate launch page", ERROR_INVALID_DATA);
+                                   std::string_view page, void (*release_ports)(), void* window) {
+    if (!page.empty() && page.size() != LaunchPageBytes) return Failure("validate launch page", ERROR_INVALID_DATA);
     std::wstring path(MAX_PATH, L'\0');
     for (;;) {
         const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
@@ -100,19 +136,22 @@ RelaunchResult RelaunchWindowsImage(std::wstring_view image, std::wstring_view g
     path.append(image);
     path.append(L".exe");
 
-    Handle section(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, LaunchPageBytes, nullptr),
-                   CloseHandle);
-    if (!section) return Failure("allocate launch page");
-    void* view = MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, page.size());
-    if (!view) return Failure("map launch page");
-    std::memcpy(view, page.data(), page.size());
-    if (!UnmapViewOfFile(view)) return Failure("unmap launch page");
-
+    // Without a page the replacement boots as from a cold start and inherits nothing.
+    Handle section(nullptr, CloseHandle), child_section(nullptr, CloseHandle);
     HANDLE inherited = nullptr;
-    const HANDLE parent = GetCurrentProcess();
-    if (!DuplicateHandle(parent, section.get(), parent, &inherited, FILE_MAP_READ, TRUE, 0))
-        return Failure("prepare read-only launch page");
-    Handle child_section(inherited, CloseHandle);
+    if (!page.empty()) {
+        section.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, LaunchPageBytes, nullptr));
+        if (!section) return Failure("allocate launch page");
+        void* view = MapViewOfFile(section.get(), FILE_MAP_WRITE, 0, 0, page.size());
+        if (!view) return Failure("map launch page");
+        std::memcpy(view, page.data(), page.size());
+        if (!UnmapViewOfFile(view)) return Failure("unmap launch page");
+
+        const HANDLE parent = GetCurrentProcess();
+        if (!DuplicateHandle(parent, section.get(), parent, &inherited, FILE_MAP_READ, TRUE, 0))
+            return Failure("prepare read-only launch page");
+        child_section.reset(inherited);
+    }
 
     auto args = Arguments(GetCommandLineW());
     const auto first = args.find_first_not_of(Separators);
@@ -120,31 +159,40 @@ RelaunchResult RelaunchWindowsImage(std::wstring_view image, std::wstring_view g
         const auto next = args.find_first_of(Separators, first);
         args = next == std::wstring_view::npos ? std::wstring_view{} : args.substr(next);
     }
-    std::wstring command = L"\"" + path + L"\" ";
-    command.append(PageArgument);
-    command.append(std::to_wstring(reinterpret_cast<uintptr_t>(inherited)));
+    std::wstring command = L"\"" + path + L"\"";
+    if (inherited) {
+        command.append(L" ");
+        command.append(PageArgument);
+        command.append(std::to_wstring(reinterpret_cast<uintptr_t>(inherited)));
+    }
     command.append(args);
     if (args.find(L"--relaunched") == std::wstring_view::npos) command.append(L" --relaunched");
 
-    SIZE_T attribute_bytes = 0;
-    InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
-    if (!attribute_bytes) return Failure("size inherited handle list");
-    std::unique_ptr<void, decltype(&LocalFree)> attributes(LocalAlloc(LMEM_FIXED, attribute_bytes), LocalFree);
-    if (!attributes) return Failure("allocate inherited handle list");
-    auto* list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.get());
-    if (!InitializeProcThreadAttributeList(list, 1, 0, &attribute_bytes))
-        return Failure("initialize inherited handle list");
-    std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>,
-                    decltype(&DeleteProcThreadAttributeList)> initialized(list, DeleteProcThreadAttributeList);
-    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   &inherited, sizeof(inherited), nullptr, nullptr))
-        return Failure("set inherited handle list");
     STARTUPINFOEXW startup{};
-    startup.StartupInfo.cb = sizeof(startup);
-    startup.lpAttributeList = list;
+    startup.StartupInfo.cb = sizeof(startup.StartupInfo);
+    HandWindow(static_cast<HWND>(window), startup.StartupInfo);
+    std::unique_ptr<void, decltype(&LocalFree)> attributes(nullptr, LocalFree);
+    std::unique_ptr<std::remove_pointer_t<LPPROC_THREAD_ATTRIBUTE_LIST>,
+                    decltype(&DeleteProcThreadAttributeList)> initialized(nullptr, DeleteProcThreadAttributeList);
+    if (inherited) {
+        SIZE_T attribute_bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attribute_bytes);
+        if (!attribute_bytes) return Failure("size inherited handle list");
+        attributes.reset(LocalAlloc(LMEM_FIXED, attribute_bytes));
+        if (!attributes) return Failure("allocate inherited handle list");
+        auto* list = static_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.get());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &attribute_bytes))
+            return Failure("initialize inherited handle list");
+        initialized.reset(list);
+        if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       &inherited, sizeof(inherited), nullptr, nullptr))
+            return Failure("set inherited handle list");
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.lpAttributeList = list;
+    }
     PROCESS_INFORMATION child{};
-    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, TRUE,
-                        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, inherited != nullptr,
+                        CREATE_SUSPENDED | (inherited ? EXTENDED_STARTUPINFO_PRESENT : 0), nullptr, nullptr,
                         &startup.StartupInfo, &child))
         return Failure("start replacement executable");
     Handle process(child.hProcess, CloseHandle);

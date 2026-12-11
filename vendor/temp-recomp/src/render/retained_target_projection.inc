@@ -182,6 +182,7 @@ void D3D12Backend::ReprojectRetainedTarget(RetainedGpuTarget& source, Target& de
         for (unsigned pass = 0; pass < passes; ++pass)
             DrawFullScreen(pipelines[pass], constants.gpu + 256 * pass, slot, sampler);
     } else {
+        Transition(destination.res.Get(), destination.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         SetBlitTarget(target_views_.Color(destination.view), destination.w, destination.h);
         DrawFullScreen(pipelines[0], constants.gpu, slot, sampler);
     }

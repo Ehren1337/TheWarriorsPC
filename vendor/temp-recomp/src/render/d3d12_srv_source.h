@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -65,11 +66,15 @@ public:
     size_t Capacity()const{return links_.size();}
     size_t Pages()const{return pages_.size();}
 };
-// Four fixed stage slots prevent a same-resource/different-view alias within
-// one copied table. Copying an owner drops its cache;moving transfers leases.
+// Each active stage owns a separate slot, so a table with distinct views of
+// the same resource can be copied without overwriting an earlier descriptor.
 class D3D12SrvSource {
+    static constexpr unsigned StageCount = 4;
     struct Entry {SrvKey key{};uint32_t slot=UINT32_MAX;};
-    std::array<Entry,4> entries_{};
+    Entry first_;
+    unsigned first_stage_ = 0;
+    using ExtraStages = std::array<Entry, StageCount - 1>;
+    std::unique_ptr<ExtraStages> extra_;
     D3D12SrvSourcePool*pool_=nullptr;
     ID3D12Resource*resource_=nullptr; // borrowed from the enclosing resource owner
 public:
@@ -78,17 +83,33 @@ public:
     D3D12SrvSource&operator=(const D3D12SrvSource&other)noexcept{if(this!=&other)Reset();return *this;}
     D3D12SrvSource(D3D12SrvSource&&other)noexcept{*this=std::move(other);}
     D3D12SrvSource&operator=(D3D12SrvSource&&other)noexcept{
-        if(this!=&other){Reset();entries_=other.entries_;pool_=std::exchange(other.pool_,nullptr);resource_=std::exchange(other.resource_,nullptr);other.entries_={};}return *this;
+        if (this != &other) {
+            Reset();
+            first_ = std::exchange(other.first_, {});
+            first_stage_ = other.first_stage_;
+            extra_ = std::move(other.extra_);
+            pool_ = std::exchange(other.pool_, nullptr);
+            resource_ = std::exchange(other.resource_, nullptr);
+        }
+        return *this;
     }
     ~D3D12SrvSource(){Reset();}
     void Reset()noexcept{
-        if(pool_)for(auto&e:entries_)if(e.slot!=UINT32_MAX)pool_->Release(e.slot);
-        entries_={};pool_=nullptr;resource_=nullptr;
+        if (pool_) {
+            pool_->Release(first_.slot);
+            if (extra_)
+                for (const auto& entry : *extra_)
+                    if (entry.slot != UINT32_MAX) pool_->Release(entry.slot);
+        }
+        first_ = {};
+        extra_.reset();
+        pool_ = nullptr;
+        resource_ = nullptr;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE Get(D3D12SrvSourcePool& pool, unsigned stage, ID3D12Resource* resource,
                                     const D3D12_SHADER_RESOURCE_VIEW_DESC& view) {
         SrvKey key;
-        if (stage >= entries_.size() || !MakeSrvKey(view, key))
+        if (stage >= StageCount || !MakeSrvKey(view, key))
             throw std::invalid_argument("Unsupported CPU SRV source description");
         return pool.Handle(Resolve(pool, stage, resource, view, key));
     }
@@ -96,10 +117,19 @@ private:
     friend void CopySrvSourceTable(D3D12SrvSourcePool&, D3D12_CPU_DESCRIPTOR_HANDLE,
         D3D12SrvSource* const*, ID3D12Resource* const*, const D3D12_SHADER_RESOURCE_VIEW_DESC*);
 
+    Entry& StageEntry(unsigned stage) {
+        if (!pool_) first_stage_ = stage;
+        if (stage == first_stage_) return first_;
+        // Most sources need one stage. Secondary slots are lazy and always
+        // keep the same index for the lifetime of the first descriptor.
+        if (!extra_) extra_ = std::make_unique<ExtraStages>();
+        return (*extra_)[stage - unsigned(stage > first_stage_)];
+    }
+
     uint32_t Resolve(D3D12SrvSourcePool& pool, unsigned stage,
         ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC& view, const SrvKey& key) {
         if (pool_ && (pool_ != &pool || resource_ != resource)) Reset();
-        auto& entry = entries_[stage];
+        auto& entry = StageEntry(stage);
         if (pool_ && entry.slot != UINT32_MAX && entry.key == key) return entry.slot;
         const uint32_t slot = entry.slot == UINT32_MAX ? pool.Acquire() : entry.slot;
         const auto handle = pool.Handle(slot);
@@ -156,5 +186,5 @@ inline void CopySrvSourceTable(D3D12SrvSourcePool& pool, D3D12_CPU_DESCRIPTOR_HA
     }
     ++pool.copies;
 }
-static_assert(sizeof(D3D12SrvSource)<=192);
+static_assert(sizeof(D3D12SrvSource) <= 80);
 } // namespace temp_recomp

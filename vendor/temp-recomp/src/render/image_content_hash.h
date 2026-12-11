@@ -1,22 +1,23 @@
 #pragma once
 
+#include "content_hash.h"
+
 #include <cstddef>
 #include <cstdint>
 
 #if defined(_WIN32) && defined(__clang__) && defined(_M_X64) && !defined(__AVX2__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#define TEMP_RECOMP_UNDEF_NOMINMAX
+#endif
 #include <windows.h>
+#ifdef TEMP_RECOMP_UNDEF_NOMINMAX
+#undef NOMINMAX
+#undef TEMP_RECOMP_UNDEF_NOMINMAX
+#endif
 #ifdef PF_AVX2_INSTRUCTIONS_AVAILABLE
-#define XXH_DISPATCH_AVX2 1
-#define XXH_TARGET_AVX2 __attribute__((target("avx2")))
-#define XXH_ACC_ALIGN 32
 #define TEMP_RECOMP_IMAGE_HASH_AVX2 1
 #endif
-#endif
-#define XXH_INLINE_ALL
-#if __has_include("../../vendor/xbox-dependencies/contrib/xxhash/xxhash.h")
-#include "../../vendor/xbox-dependencies/contrib/xxhash/xxhash.h"
-#else
-#include "../../vendor/xbox-xbe-recomp/contrib/xxhash/xxhash.h"
 #endif
 
 namespace temp_recomp {
@@ -44,8 +45,4 @@ inline uint64_t ImageContentHash(const void* data, size_t bytes) noexcept {
 } // namespace temp_recomp
 #ifdef TEMP_RECOMP_IMAGE_HASH_AVX2
 #undef TEMP_RECOMP_IMAGE_HASH_AVX2
-#undef XXH_ACC_ALIGN
-#undef XXH_TARGET_AVX2
-#undef XXH_DISPATCH_AVX2
 #endif
-#undef XXH_INLINE_ALL

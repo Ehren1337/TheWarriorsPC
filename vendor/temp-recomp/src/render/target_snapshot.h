@@ -1,6 +1,6 @@
 // Lossless native target transfer. Depth plane encoding is D3D12's copy layout.
 // Carried forward from temp-recomp's bundled XboxXBERecomp integration under MIT.
-// See vendor/xbox-xbe-recomp/LICENSE for the existing notice and terms.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the existing notice and terms.
 #pragma once
 #include <array>
 #include <cmath>

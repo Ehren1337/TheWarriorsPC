@@ -24,6 +24,7 @@ SOFTWARE.
 
 #pragma once
 
+#include "bounded_geometry_ranges.h"
 #include "d3d12_sampler_arena.h"
 #include "d3d12_srv_frame_storage.h"
 #include "d3d12_texture_array.h"
@@ -38,6 +39,7 @@ SOFTWARE.
 namespace temp_recomp {
 
 class GeometryResource;
+struct D3D12GeometryArena;
 
 // All storage retained by one D3D12 command allocator slot. The adapter
 // chooses when and where to record, and supplies that queue's real fences.
@@ -61,10 +63,18 @@ struct D3D12FrameStorage {
     D3D12SrvFrameStorage srv_storage;
     D3D12SamplerOwners sampler_heaps;
 
+    void RetainGeometryReadback(
+        const Microsoft::WRL::ComPtr<ID3D12Resource>& destination,
+        const std::shared_ptr<D3D12GeometryArena>& source,
+        const std::shared_ptr<const GeometryRanges::Lease>& range) {
+        geometry_readbacks_.push_back({source, range, destination});
+    }
+
     void Submitted(uint64_t value) noexcept {
         fence = value;
         submitted_resources_.Seal(value, garbage.size());
         submitted_geometry_.Seal(value, geometry_resources.size());
+        submitted_readbacks_.Seal(value, geometry_readbacks_.size());
         submitted_slices_.Seal(value, array_slices.size());
     }
 
@@ -76,9 +86,11 @@ struct D3D12FrameStorage {
         array_slices.clear();
         garbage.clear();
         geometry_resources.clear();
+        geometry_readbacks_.clear();
         submitted_slices_.Reset();
         submitted_resources_.Reset();
         submitted_geometry_.Reset();
+        submitted_readbacks_.Reset();
         return true;
     }
 
@@ -122,6 +134,7 @@ struct D3D12FrameStorage {
             ? garbage.size() : 0;
         if (retire) {
             submitted_geometry_.RetireCompleted(completed, geometry_resources);
+            submitted_readbacks_.RetireCompleted(completed, geometry_readbacks_);
             submitted_resources_.RetireCompleted(completed, garbage);
             submitted_slices_.RetireCompleted(completed, array_slices);
         }
@@ -129,9 +142,17 @@ struct D3D12FrameStorage {
     }
 
 private:
+    struct GeometryReadbackOwners {
+        std::shared_ptr<D3D12GeometryArena> source;
+        std::shared_ptr<const GeometryRanges::Lease> range;
+        Microsoft::WRL::ComPtr<ID3D12Resource> destination;
+    };
+
+    std::vector<GeometryReadbackOwners> geometry_readbacks_;
     SubmittedFrameResources submitted_resources_;
     SubmittedFrameResources submitted_geometry_;
     SubmittedFrameResources submitted_slices_;
+    SubmittedFrameResources submitted_readbacks_;
 };
 
 } // namespace temp_recomp

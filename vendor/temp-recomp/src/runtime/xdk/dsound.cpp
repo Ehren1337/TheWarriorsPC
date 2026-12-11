@@ -37,17 +37,22 @@ SOFTWARE.
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "../audio/calculated3d.h"
+#include "../audio/cursor_progress.h"
 #include "../audio/output.h"
+#include "../kernel/native_movie_wait.h"
 #include "../audio_adpcm_block.h"
 #include "../audio_buffer_storage.h"
 #include "../audio_callback_scheduler.h"
 #include "../audio_completion_queue.h"
 #include "../audio_packet_queue.h"
 #include "../audio_pcm16_mix.h"
+#include "../audio_envelope.h"
+#include "../audio_voice_filter.h"
 #include "../audio_voice_mix.h"
 #include "../audio_voice_routes.h"
 #include "../core/log.h"
@@ -67,6 +72,32 @@ using namespace kernel;
 
 #ifndef XDK_DSound_RecordVersion
 #define XDK_DSound_RecordVersion 0
+#endif
+
+#if XDK_DSound_RecordVersion == 3925 && HAS_TEMP_DSoundGpKeyTableInit && HAS_TEMP_DSoundGpDecodeProgram && \
+    HAS_DSound_GpBootstrap && HAS_IDirectSound_DownloadEffectsImage && HAS_TEMP_DSoundListenerConstruct && \
+    HAS_TEMP_DSoundSettingsConstruct && HAS_DSound_ListenerGpOwner && HAS_TEMP_DSoundListenerCommit && \
+    HAS_TEMP_DSoundGpReadParameters && HAS_TEMP_DSoundGpWriteParameters && HAS_TEMP_DSoundGpCommitParameters
+#include <optional>
+#include "../audio/gp_processor.h"
+#include "../audio_gp_effects_3925.h"
+#define TEMP_RECOMP_AUDIO_GP 1
+#if defined(TEMP_RECOMP_LEGACY_GP_DIAGNOSTIC)
+#include <filesystem>
+#include <windows.h>
+#include "../audio/gp_provider.h"
+#endif
+#else
+#define TEMP_RECOMP_AUDIO_GP 0
+#endif
+
+#if TEMP_RECOMP_AUDIO_GP && HAS_TEMP_DSoundSpatialAllocate && HAS_TEMP_DSoundSpatialCommit && \
+    HAS_TEMP_DSoundSpatialCalculate && HAS_TEMP_DSoundSpatialPackGains && HAS_TEMP_DSoundSpatialDopplerPitch && \
+    HAS_TEMP_DSoundSpatialSelectHrir && HAS_DSound_MixInputFormat
+#include "../audio_spatial_mix_3925.h"
+#define TEMP_RECOMP_AUDIO_GP_SPATIAL 1
+#else
+#define TEMP_RECOMP_AUDIO_GP_SPATIAL 0
 #endif
 
 #if HAS_DirectSoundGetSampleTime
@@ -152,14 +183,18 @@ constexpr uint32_t kPacketPending = 0x8000000A, kFlushed = 0x80004004;  // E_PEN
 // These owners outlive the voice map and its packets. The limits are supported
 // logical native resources, enforced at admission rather than fabricated in GetCaps.
 temp_recomp::AudioResourceBudget g_audio_resources({192, 64, 2047, UINT32_MAX});
+temp_recomp::AudioPageRuns g_audio_page_runs(g_audio_resources);
 temp_recomp::AudioResourceLease g_audio_device_resources;
 std::vector<temp_recomp::AudioResourceLease> g_audio_effect_resources;
 
 struct Packet {
     uint32_t data, size, completed_ptr, status_ptr, context;
     uint32_t used = 0;
-    temp_recomp::AudioResourceLease resources;
 };
+
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+struct GpSpatial3925;
+#endif
 
 struct Voice {
     uint32_t obj = 0;
@@ -167,6 +202,9 @@ struct Voice {
     bool stream = false;
     bool original_buffer = false; // CPU pool object and destructor remain with the original library.
     bool original_stream = false;
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    std::shared_ptr<GpSpatial3925> spatial;
+#endif
     bool owned_system = false;
     int refs = 1;
     // format
@@ -178,11 +216,21 @@ struct Voice {
     uint32_t owned = 0;  // memory the library made for the buffer
     bool playing = false, looping = false, paused = false;
     bool sync = false;  // held until IDirectSound_SynchPlayback
+    bool held = false;  // stream: packets queue up until the title resumes it
+    bool report_release = false;    // stream: flushed with ENVELOPE2, the end of the release shows in its status
+    bool release_reported = false;  // it has ended; packets queue up until the next flush
+    temp_recomp::AudioEnvelope envelope;
+    temp_recomp::AudioVoiceFilter filter;
+    float low_pass_history[2]{};  // the last samples behind the distance and occlusion filter
     bool active = false, ending = false;  // stream: took a packet since it went quiet, quiet again once they run out
     bool account_resources = false;
     double pos = 0;  // frames
     uint32_t freq = 0;  // Hz, or signed SDK pitch when pitch_mode is set
     uint32_t creation_flags = 0;
+    // DSBCAPS_FXIN: the effects send bin (DSBUFFERDESC dwInputMixBin) it plays, 0xFF when not known
+    uint8_t input_bin = 0xFF;
+    // a routed voice sends through its owner's input bin: 31 for DSBCAPS_MIXIN
+    uint8_t route_bin = 31;
     uint32_t output = 0, resume_frame = 0; // Older original buffer retains bytes,other voices retain frames.
     int32_t volume_mb = 0;
     uint32_t headroom_mb = 0;
@@ -210,6 +258,7 @@ struct Voice {
     uint32_t owned_bytes = 0;
     temp_recomp::AudioAdpcmBlock adpcm;
     temp_recomp::AudioResourceLease resources;
+    temp_recomp::AudioPageRef pages;  // the buffer's share of a mapped page run
 };
 
 using Done = temp_recomp::AudioCompletion;
@@ -239,7 +288,10 @@ const Voice* OutputParent(const Voice& v) {
         throw std::invalid_argument("Native audio output owner is missing");
     return &parent->second;
 }
-bool IsMixInput(const Voice& v) {return !v.stream&&(v.creation_flags&0x2000u)!=0;}
+// DSBCAPS_MIXIN, or DSBCAPS_FXIN with a known send bin
+bool IsMixInput(const Voice& v) {
+    return !v.stream&&((v.creation_flags&0x2000u)||((v.creation_flags&0x80000u)&&v.input_bin<32));
+}
 bool SpatialProcessing(const Voice& v) {
     // Mix/FX inputs take precedence over the spatial flag in the SDK's
     // allocation class selector. They own data but do not execute its HRTF FIR.
@@ -262,7 +314,14 @@ void RequireCalculatedPlayback(const Voice& v) {
 bool QuantizedVoice(const Voice& v) {
     return v.original_buffer||v.original_stream||CalculatedConfigured(v)||v.output||IsMixInput(v)||(v.bins_explicit&&!v.nbins);
 }
-uint32_t BinCount(const Voice& v) {return v.nbins||v.bins_explicit?v.nbins:2;}
+// The voice's bins, or the SDK's own for its channels: front, then back; six channels use all speakers.
+std::span<const uint8_t> BinsOf(const Voice& v) {
+    static constexpr uint8_t four[]={0,1,4,5},six[]={0,1,2,3,4,5};
+    if(v.nbins||v.bins_explicit)return {v.bin,v.nbins};
+    if(v.channels>=6)return six;
+    return v.channels>=4?std::span<const uint8_t>(four):std::span<const uint8_t>(six,2);
+}
+uint32_t BinCount(const Voice& v) {return uint32_t(BinsOf(v).size());}
 int32_t BinVolume(const Voice& v,unsigned bin) {
     if(v.original_buffer||v.original_stream) {
         for(unsigned slot=0;slot<v.nbins;++slot)if(v.bin[slot]==bin)return v.bin_mb[slot];
@@ -322,7 +381,6 @@ temp_recomp::StereoSample SamplePair(Voice& v, uint32_t data, uint32_t frame) {
 void Complete(Voice& v, Packet& pk, uint32_t status) {
     // The guest can reuse the input storage as soon as completion is published.
     if (v.tag == 0x69) v.adpcm.InvalidateRange(pk.data, pk.size, v.channels);
-    pk.resources.reset();
     if (pk.completed_ptr) W32(pk.completed_ptr, status == 0 || v.original_stream ? pk.size : pk.used);
     if (pk.status_ptr) W32(pk.status_ptr, status);
     if (v.callback) {
@@ -334,10 +392,29 @@ void Complete(Voice& v, Packet& pk, uint32_t status) {
 }
 
 void Levels(Voice& v, float g[2][2]) {
-    static constexpr uint8_t front_bins[2] = {0, 1};
-    const uint8_t* bins = v.nbins || v.bins_explicit ? v.bin : front_bins;
-    temp_recomp::AudioSpeakerLevels(v.channels, {bins, BinCount(v)}, v.output != 0,
-        [&](unsigned bin) { return BinGain(v, bin); }, g);
+    const auto bins = BinsOf(v);
+    const auto count = uint32_t(bins.size());
+    if ((v.channels == 1 || v.channels == 2) && count == 2 && bins[0] == 0 && bins[1] == 1) {
+        float left, right;
+        if (QuantizedVoice(v)) {
+            const auto left_level = BinAttenuation(v, 0), right_level = BinAttenuation(v, 1);
+            left = temp_recomp::AudioAttenuationGain(left_level);
+            right = right_level == left_level ? left : temp_recomp::AudioAttenuationGain(right_level);
+        } else {
+            const auto left_level = BinVolume(v, 0), right_level = BinVolume(v, 1);
+            left = Db(left_level) * v.volume * v.headroom;
+            right = right_level == left_level ? left : Db(right_level) * v.volume * v.headroom;
+        }
+        left = std::max(0.0f, left);
+        right = std::max(0.0f, right);
+        g[0][0] = left;
+        g[0][1] = v.channels == 1 ? right : 0.0f;
+        g[1][0] = 0.0f;
+        g[1][1] = v.channels == 2 ? right : 0.0f;
+    } else {
+        temp_recomp::AudioSpeakerLevels(v.channels, bins, v.output ? int(v.route_bin) : -1,
+            [&](unsigned bin) { return BinGain(v, bin); }, g);
+    }
     if (!v.is3d || v.mode == 2 || CalculatedActive(v)) return;
     temp_recomp::ApplyAudioSpatialLevels(v.mode == 1, v.p, g_listener, g_front, g_top,
                                        v.min_dist, v.max_dist, v.curve, g);
@@ -345,14 +422,32 @@ void Levels(Voice& v, float g[2][2]) {
 
 void RouteLevels(const Voice& v, float gains[2]) {
     gains[0] = gains[1] = 0;
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    if (v.spatial) {
+        gains[0] = 1;  // the 3D filter takes the mono source as it is
+        return;
+    }
+#endif
     if (!v.output) return;
-    temp_recomp::AudioMixBusLevels(v.channels, {v.bin, v.nbins},
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    if (v.original_buffer) {
+        // The 3925 voice packs one destination slot using its overall gain.
+        // That slot takes the first channel of the source hardware voice.
+        gains[0] = temp_recomp::AudioAttenuationGain(
+            temp_recomp::AudioLegacyAttenuation(v.headroom_mb, v.volume_mb, 0));
+        return;
+    }
+#endif
+    temp_recomp::AudioMixBusLevels(v.channels, {v.bin, v.nbins}, v.route_bin,
         [&](unsigned bin) { return BinGain(v, bin); }, gains);
 }
 
 // a stream goes quiet: the synch hold ends, a started one loses its pause as well
 void Deactivate(Voice& v) {
     v.sync = false;
+    v.envelope.Stop();
+    v.low_pass_history[0] = v.low_pass_history[1] = 0;
+    v.filter.Reset();
     if (v.active) v.active = v.paused = v.ending = false;
     if(v.stream)ReleaseAudioHardware(v);
 }
@@ -361,6 +456,10 @@ int32_t RawPitch(const Voice& v) {
     if(v.pitch_mode)return int32_t(v.freq);
     return temp_recomp::AudioFrequencyPitch(v.freq ? v.freq : v.rate);
 }
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+int32_t SpatialDoppler(const Voice& v);
+bool MixGpSpatial(Voice& v, temp_recomp::AudioGpMixBlock& out, uint32_t frames, const float* input);
+#endif
 double PlaybackStep(const Voice& v) {
     // The SDK's mix/FX input class always runs at the 48kHz bus rate.
     if(v.creation_flags&0x182000u)return 1.0;
@@ -372,9 +471,15 @@ double PlaybackStep(const Voice& v) {
         if(const Voice* parent=OutputParent(v)) {
             pitch+=uint32_t(RawPitch(*parent));
             if(parent->calculated&&parent->calculated->eligible)pitch+=parent->calculated->words[9];
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+            pitch += uint32_t(SpatialDoppler(*parent));
+#endif
         }
         return temp_recomp::AudioPitchStep(audio::CalculatedVoiceData::Signed(pitch));
     }
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    if(v.spatial)return temp_recomp::AudioPitchStep(RawPitch(v)+SpatialDoppler(v));
+#endif
     if(v.pitch_mode)return temp_recomp::AudioPitchStep(int32_t(v.freq));
     return double(v.freq?v.freq:v.rate)/audio::kRate;
 }
@@ -385,9 +490,90 @@ void OnEmptyStream(Voice& v) {
     ReleaseDeferredAudioHardware(v);
 }
 
+// The feedback of the one-pole low pass (I3DL2) that a 3D voice runs in every filter mode. The library puts the
+// direct path's coefficient in word 12 and the reverb's in word 13; only the direct path is heard here.
+float CalculatedLowPass(const Voice& v) {
+    if (!(v.creation_flags & 0x200010u) || !v.use_shared_3d_data || !CalculatedActive(v)) return 0;
+    return float(v.calculated->words[12] & 0xffffu) / 65536;
+}
+
+void OnEnvelopeReleased(Voice& v) {
+    if (v.stream) {
+        v.packets.ForEach([&](Packet& packet) { Complete(v, packet, kFlushed); });
+        v.packets.clear();
+        v.pos = 0;
+        v.release_reported = std::exchange(v.report_release, false);
+        Deactivate(v);
+        return;
+    }
+    v.playing = false;
+    v.resume_frame = uint32_t(v.pos);
+    ReleaseDeferredAudioHardware(v);
+}
+
+// DSENVELOPEDESC: envelope, mode, delay, attack, hold, decay, release, sustain, pitch scale, filter cutoff
+void SetEnvelope(Voice& v, uint32_t description) {
+    std::array<uint32_t, 10> d;
+    for (unsigned i = 0; i < d.size(); ++i) d[i] = R32(description + i * 4);
+    const auto unsupported = [&](const char* what) {
+        LOGE("dsound: envelope %u mode %u, pitch %d, filter %d: %s", d[0], d[1], int32_t(d[8]), int32_t(d[9]), what);
+        throw std::invalid_argument(what);
+    };
+    if (d[0] > 1 || d[1] > 3) unsupported("Unknown voice envelope");
+    if (d[0] == 0) {  // it drives the pitch and the filter only
+        if (d[1] && (d[8] || d[9])) unsupported("Native pitch and filter envelopes are unsupported");
+        return;
+    }
+#if TEMP_RECOMP_AUDIO_GP
+    if (d[1]) unsupported("Native voice envelopes before the effects processor are unsupported");
+#endif
+    using Phase = temp_recomp::AudioEnvelope::Phase;
+    constexpr Phase first[]{Phase::Off, Phase::Delay, Phase::Attack, Phase::Hold};
+    v.envelope.Configure({first[d[1]], d[2] & 0xfffu, d[3] & 0xfffu, d[4] & 0xfffu, d[5] & 0xfffu, d[6] & 0xfffu, d[7]});
+}
+// DSLFODESC: oscillator, delay, delta, pitch, filter cutoff and amplitude modulation
+void SetOscillator(uint32_t description) {
+    const auto pitch = R32(description + 12), cutoff = R32(description + 16), amplitude = R32(description + 20);
+    if (!pitch && !cutoff && !amplitude) return;
+    LOGE("dsound: oscillator %u, delay %u, delta %u: pitch %d, filter %d, amplitude %d", R32(description),
+         R32(description + 4), R32(description + 8), int32_t(pitch), int32_t(cutoff), int32_t(amplitude));
+    throw std::invalid_argument("Native voice oscillators are unsupported");
+}
+// DSFILTERDESC: mode, Q, then two words for each channel: the DLS2 cutoff and resonance (mode 1) or the
+// parametric equalizer's frequency and gain (mode 2). The library puts the first pair in the voice's FCA and the
+// second in FCB, which a 3D voice gives to its I3DL2 filter instead.
+void SetVoiceFilter(Voice& v, uint32_t description) {
+    const uint32_t mode = R32(description), q = R32(description + 4);
+    if (mode > 2) {
+        LOGE("dsound: filter mode %u, Q %u: %04X %04X %04X %04X", mode, q, R32(description + 8),
+             R32(description + 12), R32(description + 16), R32(description + 20));
+        throw std::invalid_argument("Native multi-mode voice filters are unsupported");
+    }
+    if (!mode) return v.filter.Bypass();
+    for (unsigned channel = 0; channel < 2; ++channel) {  // a mono voice's one filter covers both sides
+        const uint32_t own = description + 8 + (v.channels > 1 ? channel * 8 : 0);
+        const auto first = uint16_t(R32(own)), second = uint16_t(R32(own + 4));
+        if (mode == 1) v.filter.Configure(channel, first, second);
+        else v.filter.ConfigureEqualizer(channel, first, second, q);
+    }
+#if TEMP_RECOMP_AUDIO_GP
+    if (v.filter.Audible()) throw std::invalid_argument("Native voice filters before the effects processor are unsupported");
+#endif
+}
+
 struct DirectSoundMixAccess {
     static constexpr auto ComputeLevels = &Levels;
     static constexpr auto ComputeSendLevels = &RouteLevels;
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    static constexpr auto MixSpatial = &MixGpSpatial;
+#endif
+    static temp_recomp::AudioGpVoiceSends ComputeGpSends(const Voice& voice) {
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+        if (voice.spatial || (voice.original_buffer && voice.output)) return {};
+#endif
+        return temp_recomp::AudioGpVoiceSends::Capture(voice.channels, BinsOf(voice),
+            voice.output != 0, [&](unsigned bin) { return BinGain(voice, bin); });
+    }
     static constexpr auto Step = &PlaybackStep;
     static constexpr auto Frames = &FramesOf;
     static constexpr auto Bytes = &BytesOf;
@@ -399,16 +585,52 @@ struct DirectSoundMixAccess {
     static constexpr auto ReleasePendingVoice = &ReleaseDeferredAudioHardware;
     static constexpr auto UsesMixBus = &IsMixInput;
     static constexpr auto HasCalculatedPitch = &CalculatedConfigured;
+    static constexpr auto EnvelopeReleased = &OnEnvelopeReleased;
+    static constexpr auto LowPass = &CalculatedLowPass;
 };
+
+#if TEMP_RECOMP_AUDIO_GP
+#include "audio_gp_3925.inc"
+#endif
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+#include "audio_spatial_3925.inc"
+#else
+void PublishGpSpatialVolume(X86Context&, Voice&) {}
+#endif
+
+void PublishDirectSoundCursorProgress() noexcept {
+#ifdef _WIN32
+    audio::direct_sound_cursor_progress.Publish();
+#endif
+}
 
 void Render(float* out, uint32_t frames) {
     if(!frames)return;
-    std::memset(out, 0, frames * 2 * sizeof(float));
 #if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
     const auto executing = guest_execution::Enter();
 #endif
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+#if TEMP_RECOMP_AUDIO_GP
+    if (g_gp_session) g_gp_session->Render(out, frames);
+    else {
+        // Before an effects image is installed, retain the ordinary stereo
+        // mixer on the front pair of the already-open six-channel voice.
+        std::array<float, audio::kOutputBlockFrames * 2> stereo{};
+        if (frames > audio::kOutputBlockFrames) throw std::invalid_argument("Oversized native audio block");
+        temp_recomp::MixAudioVoices<DirectSoundMixAccess>(g_voices, stereo.data(), frames, g_route_edges != 0);
+        constexpr auto channels = temp_recomp::kAudioGpSpeakerCount;
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            auto* destination = out + frame * channels;
+            destination[0] = stereo[frame * 2];
+            destination[1] = stereo[frame * 2 + 1];
+            std::fill_n(destination + 2, channels - 2, 0.0f);
+        }
+    }
+#else
+    std::memset(out, 0, frames * 2 * sizeof(float));
     temp_recomp::MixAudioVoices<DirectSoundMixAccess>(g_voices, out, frames, g_route_edges != 0);
+#endif
+    PublishDirectSoundCursorProgress();
 }
 
 void Run(X86Context& ctx, const std::vector<Done>& done) {
@@ -417,7 +639,12 @@ void Run(X86Context& ctx, const std::vector<Done>& done) {
 
 void Start() {
     if (g_started) return;
-    if(!g_output_started){audio::StartOutput(Render);g_output_started=true;}
+    if (!g_output_started) {
+        constexpr auto layout = TEMP_RECOMP_AUDIO_GP
+            ? audio::SpeakerLayout::Surround51 : audio::SpeakerLayout::Stereo;
+        audio::StartOutput(Render, layout);
+        g_output_started = true;
+    }
     // for a title that never calls DirectSoundDoWork: its callbacks come from here instead
     StartHostThread("dsound", [](X86Context& ctx) {
         for (;;) {
@@ -448,11 +675,11 @@ void ReadFormat(Voice& v, uint32_t wfx) {
 void EnsureRouteBins(Voice& v) {
     if(!v.output)return;
     unsigned present=0;
-    for(unsigned i=0;i<v.nbins;++i)present+=v.bin[i]==31;
+    for(unsigned i=0;i<v.nbins;++i)present+=v.bin[i]==v.route_bin;
     if(present>=v.channels)return;
     const unsigned add=v.channels-present;
     if(v.nbins+add>8)v.nbins=uint8_t(8-add);
-    for(unsigned i=0;i<add;++i)v.bin[v.nbins++]=31;
+    for(unsigned i=0;i<add;++i)v.bin[v.nbins++]=v.route_bin;
     v.bins_explicit=true;
 }
 void SetBins(Voice& v, uint32_t mixbins) {
@@ -516,6 +743,11 @@ uint32_t NewBuffer(uint32_t desc, uint32_t out) {
     try {
     uint32_t flags = R32(desc + 4), bytes = R32(desc + 8);  // DSBUFFERDESC: size, flags, bytes, format, mix bins
     v.creation_flags=flags;
+#if !TEMP_RECOMP_AUDIO_GP
+    // The library gives an FX input the mix-input format and, as its data, the effects processor's copy of
+    // the send bin in dwInputMixBin. Without the processor only the voices routed to it reach that copy.
+    if(flags&0x80000u)v.input_bin=uint8_t(R32(desc+0x14)&31);
+#endif
     if(IsMixInput(v)) {
         v.tag=1;v.channels=1;v.rate=48000;v.align=4;v.bits=24;
     } else ReadFormat(v, R32(desc + 12));
@@ -553,8 +785,6 @@ void ApplyCalculatedData(Voice& v,uint32_t source) {
         LOGE("dsound: unsupported spatial calculated update: dirty %08X, creation %08X, voice %08X",dirty,v.creation_flags,v.obj);
         throw std::invalid_argument("Native spatial voice calculated-data processing is unsupported");
     }
-    if((dirty&0x80u)&&(v.creation_flags&0x200010u))
-        throw std::invalid_argument("Native calculated-data filter activation is unsupported");
     const bool eligible=(v.creation_flags&0x400010u)!=0;
     if(!eligible&&!(dirty&0x40u))return;
     std::array<uint32_t,14> snapshot{};snapshot[0]=dirty;
@@ -576,9 +806,14 @@ uint32_t VoiceProperties(Voice& v,uint32_t out) {
     // effective pitch, then five externally calculated 3D contributions. Query
     // only the non-spatial layouts whose native gain/pitch consumers are present.
     const bool calculated=CalculatedConfigured(v),quantized=QuantizedVoice(v);
-    if(SpatialProcessing(v)||!std::isfinite(v.volume)||!std::isfinite(v.headroom)||(v.channels!=1&&v.channels!=2)||
-       (!quantized&&v.nbins&&(v.nbins!=2||v.bin[0]!=0||v.bin[1]!=1)))
+    const auto bins=BinsOf(v);
+    const bool many=v.channels==4||v.channels==6;
+    if(SpatialProcessing(v)||!std::isfinite(v.volume)||!std::isfinite(v.headroom)||(v.channels!=1&&v.channels!=2&&!many)||
+       (!quantized&&!many&&v.nbins&&(v.nbins!=2||v.bin[0]!=0||v.bin[1]!=1))) {
+        LOGE("dsound: voice properties of %08X: creation %08X, stream %d, %u channels, %u bins from %u, 3D %d, output %08X", v.obj,
+             v.creation_flags, v.stream, v.channels, v.nbins, v.nbins ? v.bin[0] : 0u, v.is3d, v.output);
         throw std::invalid_argument("Native voice-properties query requires a supported non-spatial layout");
+    }
     float gains[2][2];Levels(v,gains);
     const auto attenuation=[](float gain) -> uint32_t {
         if(!std::isfinite(gain)||gain<0||gain>1)
@@ -590,24 +825,26 @@ uint32_t VoiceProperties(Voice& v,uint32_t out) {
     const int pitch=int(std::lround(4096.0*std::log2(step)));
     if(pitch< -32767||pitch>8191)throw std::invalid_argument("Native voice-properties pitch is outside the SDK range");
     std::array<uint32_t,23> result{};
-    result[0]=quantized?BinCount(v):2;
+    result[0]=uint32_t(bins.size());
     for(unsigned i=0;i<8;++i){result[1+i*2]=UINT32_MAX;result[2+i*2]=uint32_t(-10000);}
     if(quantized) {
         std::array<uint16_t,8> units{};
         for(unsigned i=0;i<result[0];++i) {
-            const unsigned bin=v.nbins||v.bins_explicit?v.bin[i]:i;
+            const unsigned bin=bins[i];
             units[i]=BinAttenuation(v,bin);
         }
         // The reviewed SDK query decodes slot 7's middle nibble from slot 6.
         // Preserve this observable query quirk; playback uses each actual gain.
         if(result[0]==8)units[7]=uint16_t((units[7]&~0xf0u)|(units[6]&0xf0u));
         for(unsigned i=0;i<result[0];++i) {
-            const unsigned bin=v.nbins||v.bins_explicit?v.bin[i]:i;
+            const unsigned bin=bins[i];
             result[1+i*2]=bin;
             result[2+i*2]=uint32_t(-int32_t((uint32_t(units[i])*100)>>6));
         }
         if(calculated&&v.use_shared_3d_data)
             for(unsigned i=0;i<5;++i)result[18+i]=v.calculated->words[std::array<unsigned,5>{1,2,9,7,8}[i]];
+    } else if(many) {
+        for(unsigned i=0;i<bins.size();++i){result[1+i*2]=bins[i];result[2+i*2]=attenuation(BinGain(v,bins[i]));}
     } else {
         result[1]=0;result[2]=attenuation(gains[0][0]);
         result[3]=1;result[4]=attenuation(gains[v.channels==1?0:1][1]);
@@ -746,7 +983,32 @@ static void AuditExports() {
         SYM(CDirectSoundStream_SetFrequency), SYM(CDirectSoundStream_SetFilter), SYM(CDirectSoundStream_SetHeadroom),
         SYM(CDirectSoundStream_SetMixBinVolumes), SYM(CDirectSoundStream_SetMixBins), SYM(CDirectSoundStream_SetOutputBuffer), SYM(CDirectSoundStream_SetMaxDistance),
         SYM(CDirectSoundStream_SetMinDistance), SYM(CDirectSoundStream_SetPosition), SYM(CDirectSoundStream_SetVelocity),
-        SYM(CDirectSoundStream_SetI3DL2Source), SYM(IDirectSoundStream_SetEG)};
+        SYM(CDirectSoundStream_SetI3DL2Source), SYM(IDirectSoundStream_SetEG),
+#if HAS_IDirectSoundStream_SetLFO
+        SYM(IDirectSoundStream_SetLFO),
+#endif
+#if HAS_IDirectSoundBuffer_SetEG
+        SYM(IDirectSoundBuffer_SetEG),
+#endif
+#if HAS_IDirectSoundBuffer_SetLFO
+        SYM(IDirectSoundBuffer_SetLFO),
+#endif
+#if HAS_IDirectSoundBuffer_SetPitch
+        SYM(IDirectSoundBuffer_SetPitch),
+#endif
+#if HAS_CDirectSoundStream_SetPitch
+        SYM(CDirectSoundStream_SetPitch),
+#endif
+#if HAS_CDirectSoundStream_SetMode
+        SYM(CDirectSoundStream_SetMode),
+#endif
+#if HAS_CDirectSoundStream_SetAllParameters
+        SYM(CDirectSoundStream_SetAllParameters),
+#endif
+#if HAS_CDirectSoundStream_SetRolloffCurve
+        SYM(CDirectSoundStream_SetRolloffCurve),
+#endif
+    };
     std::string left;
     // the library's own section: the WMA decoder shares the export ids and touches no DSOUND object
     uint32_t lo = 0, hi = 0;
@@ -783,6 +1045,9 @@ HLE_STDCALL(DirectSoundCreate, 3) {
     return 0;
 }
 HLE_STDCALL(IDirectSound_Release, 1) { return 0; }
+#if HAS_IDirectSound_AddRef
+HLE_STDCALL(IDirectSound_AddRef, 1) { return 1; }  // the host object lives as long as the process
+#endif
 #endif // Older public creation/refcounts stay original CPU code.
 #if HAS_IDirectSound_GetCaps
 HLE_STDCALL(IDirectSound_GetCaps, 2) {
@@ -829,6 +1094,18 @@ HLE_STDCALL(IDirectSound_SetOrientation, 8) {
     }
     return 0;
 }
+#if HAS_IDirectSound_SetAllParameters
+// (this, DS3DLISTENER, apply): position at +4, front at +0x1C, top at +0x28
+HLE_STDCALL(IDirectSound_SetAllParameters, 3) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    for (int i = 0; i < 3; i++) {
+        g_listener[i] = F32(R32(a[1] + 4 + i * 4));
+        g_front[i] = F32(R32(a[1] + 0x1C + i * 4));
+        g_top[i] = F32(R32(a[1] + 0x28 + i * 4));
+    }
+    return 0;
+}
+#endif
 HLE_STDCALL(DirectSoundDoWork, 0) {
     std::vector<Done> done;
     {
@@ -843,6 +1120,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
 HLE_STDCALL(IDirectSound_SynchPlayback, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     for (auto& [obj, v] : g_voices) v.sync = false;
+    PublishDirectSoundCursorProgress();
     return 0;
 }
 
@@ -904,13 +1182,22 @@ HLE_STDCALL(XAudioDownloadEffectsImage, 4) {
 }
 
 // (this, image, size, location, descriptor out): the title loaded the image itself
+#if XDK_DSound_RecordVersion != 3925 || TEMP_RECOMP_AUDIO_GP
 HLE_STDCALL(IDirectSound_DownloadEffectsImage, 5) {
+#if TEMP_RECOMP_AUDIO_GP
+    return InstallGpImage3925(ctx, a);
+#else
     std::vector<uint8_t> img(static_cast<uint8_t*>(HostPtr(a[1])), static_cast<uint8_t*>(HostPtr(a[1])) + a[2]);
     uint32_t desc = EffectsDesc(img, "from memory");
     if(!desc)return 0x8007000Eu;
     if (a[4]) W32(a[4], desc);
     return 0;
+#endif
 }
+#endif
+#if TEMP_RECOMP_AUDIO_GP
+#include "audio_gp_bindings_3925.inc"
+#endif
 // (this, effect, offset, data, size): SetEffectData keeps nothing, so effect memory reads as zero
 HLE_STDCALL(IDirectSound_GetEffectData, 5) {
     if (a[3]) std::memset(HostPtr(a[3]), 0, a[4]);
@@ -935,7 +1222,11 @@ HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
     HLE_STDCALL(IDirectSoundBuffer_##name, nargs) {         \
         std::lock_guard<std::recursive_mutex> lock(g_lock); \
         Voice* v = Find(a[0]);                              \
-        return v ? buf_##name(*v, a) : 0x80004005u;         \
+        if (!v) return 0x80004005u;                        \
+        const auto status = buf_##name(*v, a);              \
+        if constexpr (std::string_view(#name) != "GetCurrentPosition") \
+            PublishDirectSoundCursorProgress();             \
+        return status;                                     \
     }                                                       \
     static uint32_t buf_##name([[maybe_unused]] Voice& v, [[maybe_unused]] const Args& a)
 
@@ -953,12 +1244,18 @@ static uint32_t ReleaseBufferVoice(uint32_t obj) {
 #include "audio_buffer_3925.inc"
 #if XDK_DSound_RecordVersion != 3925
 BUFFER(Release, 1) {return ReleaseBufferVoice(v.obj);}
+#if HAS_IDirectSoundBuffer_AddRef
+BUFFER(AddRef, 1) { return ++v.refs; }
+#endif
 #endif
 BUFFER(Unlock, 5) {
     v.adpcm.Invalidate();
     return 0;
 }
 BUFFER(SetBufferData, 3) {
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    if (v.spatial && IsMixInput(v)) return 0x88780032u;
+#endif
 #if XDK_DSound_RecordVersion == 3925
     if(v.original_buffer)return SetBufferData3925(v,a[1],a[2]);
 #endif
@@ -970,13 +1267,28 @@ BUFFER(SetBufferData, 3) {
     return status;
 }
 BUFFER(Play, 4) {
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    if (v.spatial && IsMixInput(v)) {
+        StartGpSpatial(a.ctx, v);
+        v.looping = a[3] & 1;
+        return 0;
+    }
+#endif
 #if XDK_DSound_RecordVersion == 3925
     if(v.original_buffer&&(!v.data||!v.bytes))throw std::invalid_argument("Older native playback requires initialized audio data");
 #endif
     RequireCalculatedPlayback(v);
 #if XDK_DSound_RecordVersion == 3925
     if(v.original_buffer){
-        if(!v.playing)v.pos=FramesOf(v,v.resume_frame);
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+        // The original starts its mix-input device voice with the source.
+        if (v.output) StartGpSpatial(a.ctx, *Find(v.output));
+        const bool playing = v.playing;
+        if (v.spatial) StartGpSpatial(a.ctx, v);
+#else
+        const bool playing = v.playing;
+#endif
+        if(!playing)v.pos=FramesOf(v,v.resume_frame);
         v.resume_frame=0;v.release_remaining=0;v.playing=true;v.looping=a[3]&1;v.sync=false;
         return 0; // The older Play uses only bit0.
     }
@@ -984,6 +1296,7 @@ BUFFER(Play, 4) {
     if(!UpdateAudioResources(v,true))return 0x88780032u;
     v.resume_frame = 0;
     v.release_remaining = 0;
+    if (!v.playing || v.envelope.Releasing()) v.envelope.Start();
     v.playing = true;
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
@@ -998,13 +1311,20 @@ BUFFER(PlayEx, 4) {
     if(!UpdateAudioResources(v,true))return 0x88780032u;
     v.resume_frame = 0;
     v.release_remaining = 0;
+    if (!v.playing || v.envelope.Releasing()) v.envelope.Start();
     v.playing = true;
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
     v.sync = a[3] & 4;
     return 0;
 }
-BUFFER(Stop, 1) {
+static uint32_t StopBuffer(Voice& v) {
+#if TEMP_RECOMP_AUDIO_GP_SPATIAL
+    if (v.spatial && IsMixInput(v)) {
+        v.playing = false;
+        return 0;
+    }
+#endif
 #if XDK_DSound_RecordVersion == 3925
     if(v.original_buffer){if(v.playing)v.resume_frame=BufferPlayCursor3925(v);v.playing=false;v.release_remaining=0;return 0;}
 #endif
@@ -1014,6 +1334,7 @@ BUFFER(Stop, 1) {
     ReleaseDeferredAudioHardware(v);
     return 0;
 }
+BUFFER(Stop, 1) { return StopBuffer(v); }
 // (this, time low, time high, flags). The native voice currently implements
 // the SDK's default, unconfigured envelope (zero release rate). A requested
 // release stays playing until the audio thread retires its silent quantum.
@@ -1022,6 +1343,11 @@ BUFFER(StopEx, 4) {
         LOGE("dsound: unsupported scheduled/envelope stop: time %08X:%08X, flags %08X",a[2],a[1],a[3]);
         throw std::invalid_argument("Native scheduled buffer stop or unknown flags are unsupported");
     }
+#if XDK_DSound_RecordVersion == 3925
+    // Without flags the original forwards to the plain stop. Its release phase is not reproduced.
+    if (a[3]) throw std::invalid_argument("Older envelope buffer stop is unsupported");
+    return StopBuffer(v);
+#endif
     if(a[3]&1u) {
         if(v.playing) {
             if((a[3]&2u)&&v.looping) {
@@ -1030,6 +1356,7 @@ BUFFER(StopEx, 4) {
                 v.resume_frame=0;
                 v.adpcm.Invalidate();
             }
+            if(v.envelope.Release())return 0;
             v.release_remaining=32;
         }
         return 0;
@@ -1061,6 +1388,9 @@ BUFFER(SetPlayRegion, 3) {
     return 0;
 }
 BUFFER(SetLoopRegion, 3) {
+#if XDK_DSound_RecordVersion == 3925
+    if (v.original_buffer) return SetBufferLoopRegion3925(v, a[1], a[2]);
+#endif
     if (a[1] > v.play_len || a[2] > v.play_len - a[1]) return 0x88780032u;
     v.loop_start = a[1];
     v.loop_len = a[2] ? a[2] : v.play_len - a[1];
@@ -1103,7 +1433,7 @@ void TraceBufferCursor(const X86Context& ctx,const Voice& v,uint32_t play,uint32
 }
 BUFFER(GetCurrentPosition, 3) {
 #if XDK_DSound_RecordVersion == 3925
-    if(v.original_buffer){GetBufferPosition3925(v,a[1],a[2]);TraceBufferCursor(a.ctx,v,a[1],a[2]);return 0;}
+    if(v.original_buffer){GetBufferPosition3925(v,a.ctx,a[1],a[2]);TraceBufferCursor(a.ctx,v,a[1],a[2]);return 0;}
 #endif
     // The mixer advances after each sample and wraps before the next one. A
     // callback can therefore finish just beyond the loop end. Report the same
@@ -1149,6 +1479,7 @@ BUFFER(Lock, 8) {
 BUFFER(SetVolume, 2) {
     v.volume = Db(int32_t(a[1]));
     v.volume_mb=int32_t(a[1]);
+    PublishGpSpatialVolume(a.ctx, v);
     return 0;
 }
 BUFFER(SetFrequency, 2) {
@@ -1159,15 +1490,31 @@ BUFFER(SetFrequency, 2) {
     v.pitch_mode = false;
     return 0;
 }
-BUFFER(SetFilter, 2) {throw std::invalid_argument("Native custom buffer filter configuration is unsupported");}
+// (this, pitch): signed 4.12 octaves from 48kHz, what SetFrequency computes from a rate
+[[maybe_unused]] static void SetVoicePitch(Voice& v, uint32_t pitch) {
+    v.freq = pitch;
+    v.pitch_mode = true;
+}
+#if HAS_IDirectSoundBuffer_SetPitch
+BUFFER(SetPitch, 2) { SetVoicePitch(v, a[1]); return 0; }
+#endif
+BUFFER(SetFilter, 2) { SetVoiceFilter(v, a[1]); return 0; }
+#if HAS_IDirectSoundBuffer_SetLFO
+BUFFER(SetLFO, 2) { SetOscillator(a[1]); return 0; }
+#endif
+#if HAS_IDirectSoundBuffer_SetEG
+BUFFER(SetEG, 2) { SetEnvelope(v, a[1]); return 0; }
+#endif
 BUFFER(SetHeadroom, 2) {
     v.headroom = Db(-int32_t(a[1]));
     v.headroom_mb=a[1];
+    PublishGpSpatialVolume(a.ctx, v);
     return 0;
 }
 #if XDK_DSound_RecordVersion == 3925
 BUFFER(SetMixBinVolumes, 3) {
     SetBufferBinVolumes3925(v,a[1],a[2]);
+    PublishGpSpatialVolume(a.ctx, v);
     return 0;
 }
 #else
@@ -1185,14 +1532,14 @@ BUFFER(SetMixBins, 2) {
 }
 // The original SetMode updates the 3D record and commits unless DS3D_DEFERRED.
 // Native buffers own Voice records, not the Xbox driver's private object tree.
-BUFFER(SetMode, 3) {
-    const uint32_t mode = a[1], apply = a[2];
+static uint32_t SetVoiceMode(Voice& v, uint32_t mode, uint32_t apply) {
     if (mode > 2 || apply > 1) return 0x80070057u;
     v.pending_mode = mode;
     v.mode_pending = (apply != 0);
     if (!v.mode_pending) v.mode = mode;
     return 0;
 }
+BUFFER(SetMode, 3) { return SetVoiceMode(v, a[1], a[2]); }
 BUFFER(SetMaxDistance, 3) {
     v.max_dist = F32(a[1]);
     return 0;
@@ -1207,34 +1554,57 @@ BUFFER(SetPosition, 5) {
 }
 BUFFER(SetVelocity, 5) { return 0; }
 BUFFER(SetI3DL2Source, 3) { return 0; }
+// Native 3D voices have no Doppler shift, as with SetVelocity above, and no sound cones.
+#if HAS_IDirectSoundBuffer_SetConeAngles
+BUFFER(SetConeAngles, 4) {
+    if (a[1] < 360 || a[2] < 360) LOG_FIRST(1, "dsound: sound cones (%u, %u degrees) are not reproduced", a[1], a[2]);
+    return 0;
+}
+#endif
+#if HAS_IDirectSoundBuffer_SetConeOrientation
+BUFFER(SetConeOrientation, 5) { return 0; }
+#endif
+#if HAS_IDirectSoundBuffer_SetConeOutsideVolume
+BUFFER(SetConeOutsideVolume, 3) { return 0; }
+#endif
+#if HAS_IDirectSoundBuffer_SetDistanceFactor
+BUFFER(SetDistanceFactor, 3) { return 0; }
+#endif
+#if HAS_IDirectSoundBuffer_SetDopplerFactor
+BUFFER(SetDopplerFactor, 3) { return 0; }
+#endif
+#if HAS_IDirectSoundBuffer_SetRolloffFactor
+BUFFER(SetRolloffFactor, 3) { return 0; }
+#endif
 // (this, DS3DBUFFER, apply): position at +4, distances at +0x34 and +0x38, mode at +0x3C
-BUFFER(SetAllParameters, 3) {
-    for (int i = 0; i < 3; i++) v.p[i] = F32(R32(a[1] + 4 + i * 4));
-    v.min_dist = F32(R32(a[1] + 0x34));
-    v.max_dist = F32(R32(a[1] + 0x38));
-    v.mode = R32(a[1] + 0x3C);
+static void SetVoiceParameters(Voice& v, uint32_t parameters) {
+    for (int i = 0; i < 3; i++) v.p[i] = F32(R32(parameters + 4 + i * 4));
+    v.min_dist = F32(R32(parameters + 0x34));
+    v.max_dist = F32(R32(parameters + 0x38));
+    v.mode = R32(parameters + 0x3C);
     v.mode_pending = false;  // this legacy immediate setter supersedes a queued mode
-    return 0;
 }
+BUFFER(SetAllParameters, 3) { SetVoiceParameters(v, a[1]); return 0; }
 // (this, points, count, apply)
-BUFFER(SetRolloffCurve, 4) {
+static void SetVoiceRolloff(Voice& v, uint32_t points, uint32_t count) {
     v.curve.clear();
-    for (uint32_t i = 0; a[1] && i < std::min<uint32_t>(a[2], 64); i++) v.curve.push_back(F32(R32(a[1] + i * 4)));
-    return 0;
+    for (uint32_t i = 0; points && i < std::min<uint32_t>(count, 64); i++) v.curve.push_back(F32(R32(points + i * 4)));
 }
+BUFFER(SetRolloffCurve, 4) { SetVoiceRolloff(v, a[1], a[2]); return 0; }
 static uint32_t SetOutputRoute(Voice& v,uint32_t target) {
     if(v.output==target)return 0;
     Voice* destination=target?Find(target):nullptr;
     if(target&&!destination)throw std::invalid_argument("Unknown native audio output destination");
-    if(destination&&(!IsMixInput(*destination)||(destination->creation_flags&0x180000u)||
+    if(destination&&(!IsMixInput(*destination)||(destination->creation_flags&0x100000u)||
                      destination->channels!=1||destination->rate!=48000))
-        throw std::invalid_argument("Native output destination requires a mono 48kHz mix-input buffer");
+        throw std::invalid_argument("Native output destination requires a mono 48kHz mix-input or FX-input buffer");
     if(destination&&(v.channels!=1&&v.channels!=2))
         throw std::invalid_argument("Native routed source requires mono or stereo audio");
     if(destination&&v.is3d)
         throw std::invalid_argument("Native positional source routing is unsupported");
-    if(v.stream&&!v.packets.empty())
-        throw std::invalid_argument("Native active stream output reassociation is unsupported");
+    // A held stream keeps its queued packets; the library stops one that plays first.
+    if(v.stream&&!v.packets.empty()&&!v.paused&&!v.sync&&!v.held)
+        throw std::invalid_argument("Native playing stream output reassociation is unsupported");
     temp_recomp::ValidateAudioRoute(v.obj, target, g_voices.size(), Find);
     if(destination)++destination->refs;  // retain the new owner before releasing the old
     const uint32_t previous=v.output;
@@ -1242,14 +1612,15 @@ static uint32_t SetOutputRoute(Voice& v,uint32_t target) {
     v.release_remaining=0;
     if(previous) {
         unsigned kept=0;
-        for(unsigned i=0;i<v.nbins;++i)if(v.bin[i]!=31)v.bin[kept++]=v.bin[i];
+        for(unsigned i=0;i<v.nbins;++i)if(v.bin[i]!=v.route_bin)v.bin[kept++]=v.bin[i];
         v.nbins=uint8_t(kept);v.bins_explicit=true;--g_route_edges;
     }
     v.output=target;
+    v.route_bin=destination&&(destination->creation_flags&0x80000u)?destination->input_bin:31;
     if(destination) {
         ++g_route_edges;v.nbins=0;v.bins_explicit=true;EnsureRouteBins(v);
         // The SDK converts 1/channels to millibels for its mono mix input.
-        v.bin_mb[31]=v.channels==1?0:-602;
+        v.bin_mb[v.route_bin]=v.channels==1?0:-602;
     }
     if(previous)ReleaseBufferVoice(previous);
     return 0;
@@ -1341,6 +1712,7 @@ static void FlushStream(Voice& v) {
     v.packets.ForEach([&](Packet& packet) { Complete(v, packet, kFlushed); });
     v.packets.clear();
     v.pos = 0;
+    v.report_release = v.release_reported = false;
     g_done.TakeVoice(v.obj, t_flushed);
     Deactivate(v);
 }
@@ -1382,7 +1754,16 @@ STREAM(GetInfo, 2) {
     return 0;
 }
 STREAM(GetStatus, 2) {
-    W32(a[1], v.packets.size() < v.max_packets ? 1u : 0u);  // XMEDIASTATUS_ACCEPT_INPUT
+    uint32_t status = v.packets.size() < v.max_packets ? 1u : 0u;  // ready: it takes a packet
+#if XDK_DSound_RecordVersion != 3925
+    if (v.release_reported) status |= 0x80000;  // envelope complete
+    if (v.active && !v.held) {
+        const bool starved = v.packets.empty() && !v.ending;
+        if (starved) status |= 0x60000;  // a starved stream is paused too
+        else status |= v.paused || v.sync ? 0x20000 : 0x10000;
+    }
+#endif
+    W32(a[1], status);
     return 0;
 }
 STREAM(Process, 3) {
@@ -1391,12 +1772,16 @@ STREAM(Process, 3) {
 #if XDK_DSound_RecordVersion == 3925
     if(v.original_stream)return ProcessStream3925(v,in);
 #endif
+    // Match GetStatus and the original free-packet list before reading input.
+    if (v.packets.size() >= v.max_packets) return 0x88780032u;
     if (!in) return 0;
     Packet pk{R32(in), R32(in + 4), R32(in + 8), R32(in + 12), R32(in + 16)};
     const auto previous=v.resources.amounts();
     if(!UpdateAudioResources(v,true))return 0x88780032u;
+    // Packets take no buffer pages: the original maps only buffers through
+    // the page table GetCaps reports (DSOUND 5849 has one caller).
     uint32_t pages=0;
-    if(v.account_resources&&(!AudioBufferPages(pk.data,pk.size,pages)||!pk.resources.try_replace(g_audio_resources,{0,0,pages,0}))) {
+    if(v.account_resources&&!AudioBufferPages(pk.data,pk.size,pages)) {
         RestoreAudioResources(v,previous);return 0x8007000Eu;
     }
     bool queued=false;
@@ -1406,6 +1791,8 @@ STREAM(Process, 3) {
         if(accepted.completed_ptr)W32(accepted.completed_ptr,0);
         if(accepted.status_ptr)W32(accepted.status_ptr,kPacketPending);
     }catch(...){if(queued)v.packets.pop_back();RestoreAudioResources(v,previous);throw;}
+    if (v.release_reported) return 0;
+    if (!v.active && !v.held) v.envelope.Start();
     v.active = true;
     v.ending = false;
     return 0;
@@ -1420,12 +1807,27 @@ STREAM(Flush, 1) {
     return 0;
 }
 STREAM(FlushEx, 4) {
-    if (a[3] && !v.active) return 0;
+    if (a[3] && (!v.active || v.held)) return 0;
+    // DSSTREAMFLUSHEX_ENVELOPE, _ENVELOPE2: the packets play on until the release ends
+    if (a[3] & 6) {
+        v.report_release = (a[3] & 4) != 0;
+        if (v.envelope.Release()) return 0;
+    }
     FlushStream(v);
+    v.release_reported = (a[3] & 4) != 0;
     return 0;
 }
 STREAM(Pause, 2) {
     if(v.original_stream&&a[1]>1)return 0;
+    if (a[1] == 3) {  // DSSTREAMPAUSE_PAUSENOACTIVATE: an idle stream queues what it gets, a playing one resumes
+        if (v.active && !v.held) v.paused = v.sync = false;
+        else v.held = true;
+        return 0;
+    }
+    if (a[1] == 0 && v.held) {
+        v.held = false;
+        if (v.active) v.envelope.Start();
+    }
     v.paused = a[1] == 1;
     v.sync = a[1] == 2;
     return 0;
@@ -1440,11 +1842,18 @@ STREAM(SetFrequency, 2) {
     v.pitch_mode = false;
     return 0;
 }
-STREAM(SetFilter, 2) {throw std::invalid_argument("Native custom stream filter configuration is unsupported");}
+STREAM(SetFilter, 2) { SetVoiceFilter(v, a[1]); return 0; }
 // A custom envelope must never silently leave the default envelope active.
 HLE_STDCALL(IDirectSoundStream_SetEG, 2) {
-    throw std::invalid_argument("Native custom stream envelope configuration is unsupported");
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    Voice* v = Find(a[0]);
+    if (!v) return 0x80004005u;
+    SetEnvelope(*v, a[1]);
+    return 0;
 }
+#if HAS_IDirectSoundStream_SetLFO
+HLE_STDCALL(IDirectSoundStream_SetLFO, 2) { SetOscillator(a[1]); return 0; }
+#endif
 STREAM(SetHeadroom, 2) {
     v.headroom = Db(-int32_t(a[1]));
     v.headroom_mb=a[1];
@@ -1475,3 +1884,16 @@ STREAM(SetPosition, 5) {
 }
 STREAM(SetVelocity, 5) { return 0; }
 STREAM(SetI3DL2Source, 3) { return 0; }
+// Streams of 5233 take the buffer's pitch, mode, parameter block and rolloff setters too.
+#if HAS_CDirectSoundStream_SetPitch
+STREAM(SetPitch, 2) { SetVoicePitch(v, a[1]); return 0; }
+#endif
+#if HAS_CDirectSoundStream_SetMode
+STREAM(SetMode, 3) { return SetVoiceMode(v, a[1], a[2]); }
+#endif
+#if HAS_CDirectSoundStream_SetAllParameters
+STREAM(SetAllParameters, 3) { SetVoiceParameters(v, a[1]); return 0; }
+#endif
+#if HAS_CDirectSoundStream_SetRolloffCurve
+STREAM(SetRolloffCurve, 4) { SetVoiceRolloff(v, a[1], a[2]); return 0; }
+#endif

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -16,6 +17,18 @@ namespace temp_recomp {
 template<class Function>
 class CompactFunctionTable {
 public:
+    CompactFunctionTable() = default;
+    CompactFunctionTable(const CompactFunctionTable& other)
+        : low_(other.low_), high_(other.high_), bits_(other.bits_), ranks_(other.ranks_),
+          narrow_ranks_(other.narrow_ranks_), functions_(other.functions_) {
+        values_ = functions_.empty() ? other.values_ : std::span<const Function>(functions_);
+    }
+    CompactFunctionTable(CompactFunctionTable&& other) noexcept { Swap(other); }
+    CompactFunctionTable& operator=(CompactFunctionTable other) noexcept {
+        Swap(other);
+        return *this;
+    }
+
     template<class Range, class AddressOf, class FunctionOf>
     void Reset(uint32_t low, uint32_t high, const Range& mappings,
                AddressOf address_of, FunctionOf function_of) {
@@ -50,7 +63,51 @@ public:
                 next.functions_[index] = function_of(entry);
             }
         }
+        next.values_ = next.functions_;
         Swap(next); // Allocation/input errors leave the previous table intact.
+    }
+
+    // Generated maps can build bits and function slots in one traversal.
+    // Use ordinary Reset for an unordered, duplicate or out-of-range map.
+    template<class Range, class AddressOf, class FunctionOf>
+    bool TryResetOrdered(uint32_t low, uint32_t high, const Range& mappings,
+                         AddressOf address_of, FunctionOf function_of) {
+        if (high < low || mappings.size() > uint64_t(high) - low) return false;
+        CompactFunctionTable next;
+        next.low_ = low;
+        next.high_ = high;
+        next.bits_.assign(size_t((uint64_t(high) - low + 63) / 64), 0);
+        next.functions_.reserve(mappings.size());
+
+        uint64_t next_address = low;
+        for (const auto& mapping : mappings) {
+            const auto address = uint32_t(address_of(mapping));
+            if (!next.AddOrderedAddress(address, next_address)) return false;
+            next.functions_.push_back(function_of(mapping));
+        }
+        next.values_ = next.functions_;
+        next.FillOrderedRanks();
+        Swap(next);
+        return true;
+    }
+
+    // Generated pointer storage must outlive every copy of the table.
+    bool TryResetGenerated(uint32_t low, uint32_t high, std::span<const uint32_t> addresses,
+                           std::span<const Function> functions) {
+        if (high < low || addresses.size() != functions.size() ||
+            addresses.size() > uint64_t(high) - low)
+            return false;
+        CompactFunctionTable next;
+        next.low_ = low;
+        next.high_ = high;
+        next.bits_.assign(size_t((uint64_t(high) - low + 63) / 64), 0);
+        uint64_t next_address = low;
+        for (const auto address : addresses)
+            if (!next.AddOrderedAddress(address, next_address)) return false;
+        next.values_ = functions;
+        next.FillOrderedRanks();
+        Swap(next);
+        return true;
     }
 
     Function Find(uint32_t address) const noexcept {
@@ -60,7 +117,7 @@ public:
         uint64_t bit = uint64_t(1) << (offset % 64);
         uint64_t bits = bits_[word];
         if (!(bits & bit)) return Function{};
-        return functions_[Rank(word) + size_t(std::popcount(bits & (bit - 1)))];
+        return values_[Rank(word) + size_t(std::popcount(bits & (bit - 1)))];
     }
 
     void Clear() noexcept { CompactFunctionTable empty; Swap(empty); }
@@ -69,9 +126,24 @@ public:
              + functions_.capacity() * sizeof(Function)
              + narrow_ranks_.capacity() * sizeof(uint16_t);
     }
-    size_t Size() const noexcept { return functions_.size(); }
+    size_t Size() const noexcept { return values_.size(); }
 
 private:
+    bool AddOrderedAddress(uint32_t address, uint64_t& next) noexcept {
+        if (address < next || address >= high_) return false;
+        next = uint64_t(address) + 1;
+        const auto offset = address - low_;
+        bits_[offset / 64] |= uint64_t(1) << (offset % 64);
+        return true;
+    }
+
+    void FillOrderedRanks() {
+        if (Size() <= std::numeric_limits<uint16_t>::max())
+            FillRanks(narrow_ranks_);
+        else
+            FillRanks(ranks_);
+    }
+
     template<class RankType>
     void FillRanks(std::vector<RankType>& ranks) {
         ranks.resize(bits_.size());
@@ -93,12 +165,14 @@ private:
         ranks_.swap(other.ranks_);
         narrow_ranks_.swap(other.narrow_ranks_);
         functions_.swap(other.functions_);
+        std::swap(values_, other.values_);
     }
     uint32_t low_ = 0, high_ = 0;
     std::vector<uint64_t> bits_;
     std::vector<uint32_t> ranks_;
-    std::vector<Function> functions_;
+    std::span<const Function> values_;
     std::vector<uint16_t> narrow_ranks_;
+    std::vector<Function> functions_;
 };
 
 } // namespace temp_recomp

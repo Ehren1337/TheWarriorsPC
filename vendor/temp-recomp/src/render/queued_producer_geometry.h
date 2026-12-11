@@ -2,6 +2,7 @@
 #pragma once
 
 #include "d3d12_producer_upload_pages.h"
+#include "native_geometry/unit_coordinates.h"
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
@@ -73,22 +74,7 @@ public:
 // Same UV eligibility as the ordinary D3D12 path. The producer scans original
 // readable data before copying, so the renderer never reads mapped upload data.
 inline bool TypedUnitCoordinatesForD3D12(const gpu::Assembled& a) {
-    constexpr float low = -1e-4f, high = 1.0001f;
-    if (a.native_fetch || !a.vertices.empty() || !a.vertex_count || a.vertex_count > 4096) return false;
-    bool any = false;
-    for (unsigned r = 0; r < 16; ++r) {
-        const auto& e = a.elements[r];
-        if (!(a.regs >> r & 1) || e.format != DXGI_FORMAT_R32G32_FLOAT) continue;
-        const auto& vb = a.buffers[e.buffer];
-        if (!vb.src || !vb.stride || uint64_t(a.vertex_count) * vb.stride > vb.bytes) return false;
-        for (uint32_t v = 0; v < a.vertex_count; ++v) {
-            float uv[2];
-            std::memcpy(uv, vb.src + size_t(v) * vb.stride + e.offset, sizeof(uv));
-            if (!(uv[0] >= low && uv[0] <= high && uv[1] >= low && uv[1] <= high)) return false;
-        }
-        any = true;
-    }
-    return any;
+    return HasUnitTextureCoordinates(a);
 }
 
 class QueuedPageGeometry final : public GeometryResource {
@@ -148,10 +134,8 @@ inline std::shared_ptr<const GeometryRecord> TryCaptureQueuedPage(ProducerPageSo
     if (target.empty() || !QueuedUvWithinStride(mesh)) return {};
     GeometryStorageLayout layout(mesh);
     if (layout.Bytes() != size) throw std::logic_error("Queued geometry extent differs from its checked layout");
-    const auto fp = _mm_getcsr();
-    _mm_setcsr(fp | 0x1f80u);
+    // The unit-coordinate scan compares integer bit patterns and leaves MXCSR intact.
     const bool unit = TypedUnitCoordinatesForD3D12(mesh);
-    _mm_setcsr(fp);
     layout.Pack(mesh, target);
     return GeometryRecord::CaptureInlineResource<QueuedPageGeometry>(
         (8u << 20) + texture_bytes, texture_bytes, payload, renderer, range, std::move(layout), offset, unit);

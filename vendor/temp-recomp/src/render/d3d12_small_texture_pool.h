@@ -26,7 +26,11 @@ class D3D12SmallTexturePool {
     static constexpr uint32_t PageBytes = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     static constexpr uint32_t BlockBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     static constexpr uint32_t DenseBlockBytes = 3 * BlockBytes;
-    static constexpr uint32_t CohortPages = 3 * BlockBytes / (4 * PageBytes);
+    // Each of these sizes takes its own regular heap unless smaller
+    // textures can fill the tail. Four fit together in a dense heap.
+    static constexpr bool FitsDenseCohort(uint32_t pages) noexcept {
+        return pages > BlockBytes / (2 * PageBytes) && pages <= DenseBlockBytes / (4 * PageBytes);
+    }
     static constexpr uint64_t RegularCohortLease = uint64_t{1} << 63;
     struct Block {
         Heap heap;
@@ -80,7 +84,7 @@ class D3D12SmallTexturePool {
     mutable std::mutex mutex_;
     uint64_t created_=0,placed_=0,failures_=0,activations_=0;
 
-    static Range Reserve(const std::shared_ptr<Block>& block, uint32_t pages) noexcept {
+    static Range Reserve(const std::shared_ptr<Block>& block, uint32_t pages, bool cohort) noexcept {
         const uint64_t page_mask = (uint64_t(1) << (block->bytes / PageBytes)) - 1;
         const uint64_t run = (uint64_t(1) << pages) - 1;
         auto used = block->used.load(std::memory_order_acquire);
@@ -96,7 +100,7 @@ class D3D12SmallTexturePool {
             if (!starts) return {};
             const uint32_t first = std::countr_zero(starts);
             uint64_t mask = run << first;
-            if (block->bytes == BlockBytes && pages == CohortPages) mask |= RegularCohortLease;
+            if (block->bytes == BlockBytes && cohort) mask |= RegularCohortLease;
             if (block->used.compare_exchange_weak(used, used | mask, std::memory_order_acq_rel,
                                                   std::memory_order_acquire))
                 return Range(block, mask, first * PageBytes);
@@ -137,21 +141,19 @@ public:
                          shape.bytes_per_block > BlockBytes)
             return S_FALSE;
 
-        const auto query = [&](const D3D12_RESOURCE_DESC& desc) {
-            return sizes ? sizes->Query(*device, desc) : device->GetResourceAllocationInfo(0, 1, &desc);
-        };
         auto compact_desc=original;compact_desc.Alignment=PageBytes;
-        const auto allocation=query(compact_desc);
+        const auto allocation = sizes ? sizes->Query(*device, compact_desc)
+            : device->GetResourceAllocationInfo(0, 1, &compact_desc);
+        // The admitted original descriptor uses the default 64 KiB alignment.
+        // A valid driver-sized range below 64 KiB already proves a saving.
         if(allocation.Alignment!=PageBytes||!allocation.SizeInBytes||
            allocation.SizeInBytes>=BlockBytes||allocation.SizeInBytes%PageBytes)return S_FALSE;
-        const auto committed=query(original);
-        if(committed.SizeInBytes==UINT64_MAX||allocation.SizeInBytes>=committed.SizeInBytes)return S_FALSE;
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             if(device_&&device_.Get()!=device)return E_INVALIDARG;
             if(!device_)device_=device;
             const auto pages=uint32_t(allocation.SizeInBytes/PageBytes);
-            const bool cohort = pages == CohortPages;
+            const bool cohort = FitsDenseCohort(pages);
             uint32_t regular_cohort = 0;
             Range range;
             bool deferred_heap = false;
@@ -159,15 +161,15 @@ public:
                 if(auto block=it->lock()){
                     if (cohort && (block->used.load(std::memory_order_relaxed) & RegularCohortLease))
                         ++regular_cohort;
-                    if (cohort || block->bytes == BlockBytes) range=Reserve(block,pages);
+                    if (cohort || block->bytes == BlockBytes) range=Reserve(block,pages,cohort);
                     if(range)break;
                     ++it;
                 }else it=blocks_.erase(it);
             }
             if(!range){
                 auto block=std::make_shared<Block>();
-                // A 192 KiB heap holds four 48 KiB textures. Let a cohort
-                // show concurrent demand before allocating the larger heap.
+                // Use the larger heap only after concurrent textures
+                // already need four separate regular heaps.
                 if (cohort && regular_cohort >= 4) block->bytes = DenseBlockBytes;
                 D3D12_HEAP_DESC desc{};desc.SizeInBytes=block->bytes;
                 desc.Alignment=BlockBytes;desc.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;
@@ -176,7 +178,7 @@ public:
                     ? residency_->CreateSmallHeap(*device, desc, block->heap, deferred_heap)
                     : device->CreateHeap(&desc, IID_PPV_ARGS(&block->heap));
                 if(hr!=S_OK||!block->heap){++failures_;return FAILED(hr)?hr:E_UNEXPECTED;}
-                blocks_.emplace_back(block);++created_;range=Reserve(block,pages);
+                blocks_.emplace_back(block);++created_;range=Reserve(block,pages,cohort);
             }
             if(!range){++failures_;return E_OUTOFMEMORY;}
             // Also keep the heap alive through local resource destruction on

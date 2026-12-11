@@ -5,13 +5,14 @@ from pathlib import Path
 def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest()
 
 DEPENDENCIES = "vendor/xbox-dependencies"
+# Removed historical tree. Kept only as a name so older committed revisions that
+# still contain it can be packaged; current checkouts never fall back to it.
 HISTORICAL_VENDOR = "vendor/xbox-xbe-recomp"
 LAYOUT_MODULE = "cmake/XboxSourceDependencies.cmake"
 
 
 def dependency_source(root):
-    bundled = root / DEPENDENCIES
-    return bundled if bundled.is_dir() else root / HISTORICAL_VENDOR
+    return root / DEPENDENCIES
 
 
 def source_paths(root):

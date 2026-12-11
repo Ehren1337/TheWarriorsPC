@@ -26,6 +26,7 @@ SOFTWARE.
 #include "../render/d3d12_host.h"
 #include "app/app.h"
 #include "core/display_pacing.h"
+#include "../runtime/core/input.h"
 
 namespace temp_recomp {
 
@@ -34,7 +35,7 @@ public:
     D3D12HostBindings Bindings() override {
         const auto& settings = app::Get();
         return {settings.aniso, settings.vsync, app::UiLock(), app::kGame.ui,
-                app::kGame.picture_top, app::kGame.picture_height};
+                app::kGame.picture_top, app::kGame.picture_height, &settings.xbox_blur, input::PollPaused};
     }
 
     void* WindowHandle() const override { return app::Window(); }
@@ -47,6 +48,8 @@ public:
     D3D12RenderShape RenderShape(uint32_t guest_height) const override {
         return {app::RenderScale(guest_height), app::AspectWiden()};
     }
+
+    void RenderScaleRefused(float kept) override { app::RenderScaleRefused(kept); }
 
     float TargetAspect() const override { return app::TargetAspect(); }
 

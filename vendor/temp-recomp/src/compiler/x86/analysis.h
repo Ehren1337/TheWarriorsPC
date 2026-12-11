@@ -47,6 +47,7 @@ struct Config {
     bool native_attribute_batches = false;  // automatic bounded scopes, runtime opt-in
     bool native_local_x87 = false; // structurally admitted heavy functions;false keeps reference
     bool native_x87_arithmetic = false; // explicit binary64/NaN contract;qualification opt-in
+    bool native_x87_float_copies = false; // forward original m32 operands through straight-line copies
     bool gap_fill = true;
     bool pointer_seeds = true;
     std::multimap<uint32_t, Hook> hooks;
@@ -94,20 +95,27 @@ public:
     std::set<uint32_t> continuations;  // non-local destinations; never ordinary indirect calls
     std::map<uint32_t,int32_t> continuation_stacks; // SEH3 handler -> saved ESP offset from owner EBP
     std::set<uint32_t> seh_prologue_owners; // frames registered through a verified out-of-line helper
+    std::set<uint32_t> coroutine_points;  // calls of a context-switch saver (guest_coroutines.h)
+    std::set<uint32_t> coroutine_starts;  // a scheduler's call that starts a coroutine on reserved stack
+    std::set<uint32_t> switch_rets;       // returns in the straight line after esp was loaded from memory
 
     // body of a function: instruction addresses reachable without entering other entries
     std::vector<uint32_t> Body(uint32_t entry) const;
 
 private:
     bool DecodeFlow(uint32_t va, Insn& out, JumpTable* jt);
-    bool Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls);
+    bool Walk(uint32_t entry, bool trusted, std::vector<uint32_t>* calls, bool allow_instruction_overlap = false);
     void SeedPointers(bool late = false);
     bool PlausibleEntry(uint32_t va) const;
+    bool PaddingByteInsideInstruction(uint32_t va) const;
+    uint32_t FillerEnd(uint32_t va) const;
+    bool IsStackCallbackAdapter(uint32_t va);
     void Adopt(const std::vector<uint32_t>& calls, bool trusted);
     void GapFill();
     void EhContinuations();
     void Seh3Continuations();
     void NonlocalContinuations();
+    void SwitchReturns();
     void MakeFunction(uint32_t va);
     bool ReadTable(uint32_t jmp_va, const ZydisDecodedOperand& mem, JumpTable& jt);
     bool SledTable(uint32_t jmp_va, const uint32_t* ring, int nring, JumpTable& jt);

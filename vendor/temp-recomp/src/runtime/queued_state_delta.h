@@ -11,6 +11,18 @@
 
 namespace temp_recomp {
 
+struct QueuedStateRun {
+    uint16_t offset;
+    uint16_t size;
+
+    bool Extend(uint16_t next, uint16_t bytes) noexcept {
+        const auto total = uint32_t(size) + bytes;
+        if (uint32_t(offset) + size != next || total > UINT16_MAX) return false;
+        size = uint16_t(total);
+        return true;
+    }
+};
+
 // Stage records in the producer-owned batch. Encoding writes the sent state
 // only after all allocations have succeeded. A failed append preserves earlier
 // commands and releases any shader owners already staged for this command.

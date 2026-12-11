@@ -148,9 +148,6 @@ inline bool CopyPalette(const PaletteView& view, uint32_t (&out)[256]) {
 }
 // Source conversion defaults on after validation. Unknown/0 retain the
 // reference. Native applications can always supply PaletteView directly.
-inline bool UseNativePaletteBindings(const char* value) {
-    return !value || std::strcmp(value,"1")==0;
-}
 class PaletteSource {
 public:
     virtual ~PaletteSource() = default;

@@ -288,6 +288,8 @@ public:
     virtual bool SupportsSourceCopies(const Surface&,const Surface&)const{return false;}
     virtual void CopyHost(const Surface&,const Surface&,CopyRegions){throw std::logic_error("Backend lacks native copies");}
     virtual void Present(const Surface& front) = 0;
+    // What a title drew into the picture on the screen, with no swap: shown without the frame cap or a display wait
+    virtual void PresentProgress(const Surface& front) { Present(front); }
     // the CPU is about to touch this resource's memory: write GPU results back first. size: the surface's bytes in
     // guest memory, 0 when unknown; a read-back that would write more than size is refused
     virtual void Sync(uint32_t data_va, uint32_t size) = 0;
@@ -446,7 +448,7 @@ inline std::atomic<uint64_t> g_perf_inline_program_cache[2]{};
 inline std::atomic<uint64_t> g_perf_wait_kind_ns[6];  // read-back, resource, fence, flush, copy, next frame
 inline std::atomic<uint64_t> g_perf_sync_late{0}, g_perf_sync_block{0};  // read-backs the title waited for, by cause
 
-// F3: save the next frame, every draw and target, under diag::CaptureDir
+// Insert: save the next frame, every draw and target, under diag::CaptureDir
 inline std::atomic<bool> g_capture{false};
 
 }  // namespace gpu

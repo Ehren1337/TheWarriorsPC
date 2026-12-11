@@ -38,8 +38,8 @@ namespace kernel {
 const char* ImageExe(std::string xbe_path);
 [[noreturn]] void Relaunch(const char* exe, std::string_view page);
 extern std::string g_launch_file;
-// The display a title keeps up through a quick reboot (D3DDevice_PersistDisplay): its front buffer goes to a file
-// beside launch.bin, and the next instance finds it as a surface at AvGetSavedDataAddress.
+// The display a title keeps up through a quick reboot (D3DDevice_PersistDisplay): its front buffer is copied in
+// memory and goes to a file beside launch.bin when the reboot happens, and the next instance finds it as a surface at AvGetSavedDataAddress.
 void SavePersistedDisplay(uint32_t common, uint32_t format, uint32_t size, const void* pixels, uint32_t bytes);
 uint32_t SavedDataAddress();
 void SetSavedDataAddress(uint32_t surface);

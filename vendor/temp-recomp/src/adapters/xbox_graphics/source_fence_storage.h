@@ -32,7 +32,7 @@ namespace temp_recomp {
 // Keep the report and ring storage private until the device adopts them.
 struct PendingSourceFenceStorage {
     static constexpr uint32_t ReportBytes = 0x60;
-    static constexpr uint32_t SegmentBytes = 64 * 8;
+    static constexpr uint32_t SegmentBytes = 64 * 12;  // 5849 segments have 8 bytes, 4134 segments 12
     uint32_t report = 0;
     uint32_t segments = 0;
 

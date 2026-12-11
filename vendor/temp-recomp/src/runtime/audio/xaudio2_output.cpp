@@ -30,6 +30,8 @@ SOFTWARE.
 #endif
 #include <windows.h>
 #include <xaudio2.h>
+#include <ks.h>
+#include <ksmedia.h>
 
 #include <cstdlib>
 #include <array>
@@ -41,9 +43,11 @@ SOFTWARE.
 #include <stdexcept>
 #include <stop_token>
 #include <thread>
+#include <type_traits>
 
 #include "output.h"
 #include "../core/log.h"
+#include "../frame_pause.h"
 #include "../shutdown_state.h"
 
 namespace audio {
@@ -101,7 +105,7 @@ uint32_t SampleTime() {
     return uint32_t(state.SamplesPlayed);
 }
 
-void StartOutput(std::function<void(float*, uint32_t)> render) {
+void StartOutput(std::function<void(float*, uint32_t)> render, SpeakerLayout layout) {
     std::lock_guard lock(g_output_mutex);
     if (temp_recomp::ShutdownRequested()) throw OutputError(uint32_t(HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED)));
     if (g_output_worker.joinable()) {
@@ -112,9 +116,11 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
 
     std::promise<void> ready;
     auto initialized = ready.get_future();
-    g_output_worker = std::jthread([render = std::move(render), ready = std::move(ready)](std::stop_token stop) mutable {
-        constexpr uint32_t kFrames = kRate / 100, kQueueDepth = 3;
-        std::array<float, kQueueDepth * kFrames * 2> buffers{};
+    auto worker = [render = std::move(render), ready = std::move(ready)](std::stop_token stop, auto format) mutable {
+        constexpr bool surround = decltype(format)::value == SpeakerLayout::Surround51;
+        constexpr uint16_t channels = surround ? 6 : 2;
+        constexpr uint32_t kFrames = kOutputBlockFrames, kQueueDepth = kOutputQueueDepth;
+        std::array<float, kQueueDepth * kFrames * channels> buffers{};
         const auto apartment=CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const std::unique_ptr<void, decltype(&CloseHandle)> wake_event(
             CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
@@ -126,13 +132,20 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
         IXAudio2MasteringVoice* master = nullptr;
         IXAudio2SourceVoice* voice = nullptr;
         bool registered = false;
-        WAVEFORMATEX wf{};
-        wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-        wf.nChannels = 2;
+        WAVEFORMATEXTENSIBLE wave{};
+        auto& wf = wave.Format;
+        wf.wFormatTag = surround ? WAVE_FORMAT_EXTENSIBLE : WAVE_FORMAT_IEEE_FLOAT;
+        wf.nChannels = channels;
         wf.nSamplesPerSec = kRate;
         wf.wBitsPerSample = 32;
-        wf.nBlockAlign = 8;
-        wf.nAvgBytesPerSec = kRate * 8;
+        wf.nBlockAlign = channels * sizeof(float);
+        wf.nAvgBytesPerSec = kRate * wf.nBlockAlign;
+        if constexpr (surround) {
+            wf.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+            wave.Samples.wValidBitsPerSample = wf.wBitsPerSample;
+            wave.dwChannelMask = KSAUDIO_SPEAKER_5POINT1;
+            wave.SubFormat = GUID{STATIC_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
+        }
         auto release_output = [&] {
             {
                 std::lock_guard lock(g_sample_voice_mutex);
@@ -191,13 +204,24 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
                     }
                     continue;
                 }
+                // Paused for a capture: the voice stops with its queue kept and the mixer
+                // renders nothing, so sound and every cursor resume where they stood.
+                if (temp_recomp::FramePause::Held()) {
+                    status = voice->Stop(0);
+                    if (FAILED(status)) break;
+                    temp_recomp::FramePause::WaitWhileHeld([&] { return stop.stop_requested(); });
+                    if (stop.stop_requested()) break;
+                    status = voice->Start(0);
+                    if (FAILED(status)) break;
+                    continue;
+                }
                 // A completion releases the oldest slot before this write.
                 // Keep the slot cursor independent of the wrapping count.
-                float* block = buffers.data() + next_slot * kFrames * 2;
+                float* block = buffers.data() + next_slot * kFrames * channels;
                 render(block, kFrames);
                 if (stop.stop_requested()) break;
                 XAUDIO2_BUFFER buffer{};
-                buffer.AudioBytes = kFrames * 2 * sizeof(float);
+                buffer.AudioBytes = kFrames * channels * sizeof(float);
                 buffer.pAudioData = reinterpret_cast<const BYTE*>(block);
                 status = voice->SubmitSourceBuffer(&buffer);
                 if (FAILED(status)) break;
@@ -212,7 +236,11 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
         release_output();
         if (FAILED(status)) LOGE("audio: XAudio2 output stopped: %08X", uint32_t(status));
         else LOGR("audio: XAudio2 output released");
-    });
+    };
+    if (layout == SpeakerLayout::Surround51)
+        g_output_worker = std::jthread(std::move(worker), std::integral_constant<SpeakerLayout, SpeakerLayout::Surround51>{});
+    else
+        g_output_worker = std::jthread(std::move(worker), std::integral_constant<SpeakerLayout, SpeakerLayout::Stereo>{});
     try {
         initialized.get();
     } catch (...) {

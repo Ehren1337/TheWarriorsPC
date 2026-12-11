@@ -23,11 +23,13 @@ SOFTWARE.
 */
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <span>
 
+#include "audio/cursor_progress.h"
 #include "core/guest_execution_scope.h"
 #include "core/log.h"
 #include "core/profile.h"
@@ -37,6 +39,7 @@ SOFTWARE.
 #include "kernel_status.h"
 #include "kernel_thread.h"
 #include "kernel/native_movie_wait.h"
+#include "kernel/presented_frame_wait.h"
 #include "host_frame_pacer.h"
 #include "guest_time.h"
 #include "host_write_exclusion.h"
@@ -53,7 +56,6 @@ namespace kernel {
 namespace {
 
 std::mutex g_dispatch;
-std::condition_variable g_cv;
 std::condition_variable g_absolute_delay_cv;
 uint64_t g_clock_generation = 0;  // under g_dispatch
 void NotifyObject(Object& object);
@@ -192,7 +194,6 @@ static uint32_t WaitForObjects(std::span<const ObjectRef> objs, bool wait_all, i
     // lock. A tick cannot slip between reset and registration, or be lost if the
     // producer subsequently clears its event before this thread is scheduled.
     if (reset_event) SetSignal(*objs.front(), 0);
-    const bool targeted = reset_event || NativeWaitsEnabled();
     DispatcherWaiter registration(g_dispatcher_waits); // Detaches before lock destruction on every return.
     for (;;) {
         if (const auto result = registration.Result()) return kWait0 + *result;
@@ -210,7 +211,6 @@ static uint32_t WaitForObjects(std::span<const ObjectRef> objs, bool wait_all, i
                 return kUserApc;
             }
         }
-        auto legacy_interval = duration_cast<nanoseconds>(milliseconds(50));
         if (!infinite) {
             // A zero timeout polls after real object/APC checks;it needs no clock.
             if (immediate) return kTimeout;
@@ -220,20 +220,16 @@ static uint32_t WaitForObjects(std::span<const ObjectRef> objs, bool wait_all, i
             }
             const int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
             if (now >= deadline) return kTimeout;
-            if (!targeted) legacy_interval = std::min(legacy_interval, nanoseconds(deadline - now));
         }
         TEMP_XBE_ZONE("Native kernel object wait");
-        if (targeted && !registration.Attached()) {
+        if (!registration.Attached()) {
             auto** apc_wake = alertable && self ? &self->dispatcher_wait : nullptr;
             registration.Attach(objs, wait_all, me, g_thread_wait_cv, apc_wake);
         }
         // The targeted registry reserves signals under g_dispatch. APC enqueue
-        // also takes that lock to deliver a wake. Keep the bounded poll only for
-        // legacy broadcast waits, and recheck readiness after every wake.
+        // also takes that lock to deliver a wake. Recheck readiness after every wake.
         [[maybe_unused]] const guest_execution::Park parked;
-        if (!targeted) {
-            g_cv.wait_for(lock, legacy_interval);
-        } else if (infinite) {
+        if (infinite) {
             g_thread_wait_cv.wait(lock);
         } else {
             g_thread_wait_cv.wait_until(lock, steady_clock::time_point(nanoseconds(deadline)));
@@ -362,29 +358,37 @@ int32_t ReleaseMutant(Object& o, uint32_t& status) {
     return old;
 }
 
-bool NativeMovieWaitEnabled() noexcept {
-    static const bool enabled = [] {
-        const char* value = std::getenv("TEMP_RECOMP_NATIVE_MOVIE_WAIT");
-        return !value || !std::strcmp(value,"1");
-    }();
-    return enabled;
-}
-
 void WaitAfterIdleMovie(const temp_recomp::MovieWaitPass& pass, uint32_t result) noexcept try {
 #ifdef _WIN32
     using Pass = temp_recomp::MovieWaitPass;
     const auto handle = pass.ReadyHandle(result,Pass::Clock::now());
     if (!handle) return;
+    const auto video = FromHandle(handle);
+    const auto audio_handle = pass.AudioHandle();
+    const auto sound = audio_handle ? FromHandle(audio_handle) : ObjectRef{};
+    if (!video || (audio_handle && (!sound || sound == video))) return;
     {
-        const auto object = FromHandle(handle);
-        if (!object) return;
         const std::lock_guard lock(g_dispatch);
-        // An already-owned recursive mutex can survive the two balanced
-        // acquisitions and releases. Never park the movie caller under it.
-        if (object->type != ObjType::Mutant || object->recursion ||
-            object->owner || object->signal != 1) return;
+        const auto is_free = [](const Object& object) {
+            // A previously owned recursive mutex can survive a balanced pass.
+            return object.type == ObjType::Mutant && !object.recursion && !object.owner && object.signal == 1;
+        };
+        if (!is_free(*video) || (sound && !is_free(*sound))) return;
     }
-    if (!pass.ReadyHandle(result,Pass::Clock::now())) return;
+    const auto now = Pass::Clock::now();
+    if (!pass.ReadyHandle(result,now)) return;
+    if (sound) {
+        static thread_local audio::CursorProgress::Wait wait;
+        [[maybe_unused]] const guest_execution::Park parked;
+        if (wait.Until(audio::direct_sound_cursor_progress,pass.AudioGeneration(),now+Pass::Quantum)) {
+            static thread_local bool reported = false;
+            if (!reported) {
+                reported = true;
+                LOGR("native movie audio wait: original refill check completed and both mutexes released");
+            }
+        }
+        return;
+    }
     static thread_local temp_recomp::FramePacingTimer<temp_recomp::Win32FrameTimerApi> timer;
     [[maybe_unused]] const guest_execution::Park parked;
     if (timer.Wait(Pass::Quantum)) {
@@ -392,6 +396,46 @@ void WaitAfterIdleMovie(const temp_recomp::MovieWaitPass& pass, uint32_t result)
         if (!reported) {
             reported = true;
             LOGR("native movie wait: original idle callback completed and mutex released");
+        }
+    }
+#else
+    (void)pass;
+    (void)result;
+#endif
+} catch (...) {
+    // An unavailable native wait leaves the ordinary guest retry in charge.
+}
+
+namespace {
+PresentedFrameProgress g_presented_frames;
+}
+
+void NotifyPresentedFrame() noexcept { g_presented_frames.Notify(); }
+
+void WaitForPresentedFrame(const volatile uint32_t* displayed, const volatile uint32_t* submitted,
+                           uint32_t limit) noexcept try {
+    const auto drained = [&] { return uint32_t(*submitted - *displayed) < limit; };
+    if (drained()) return;
+    TEMP_XBE_ZONE("Native presented frame wait");
+    [[maybe_unused]] const guest_execution::Park parked;
+    static std::atomic<bool> reported{false};
+    if (g_presented_frames.WaitFor(drained, kPresentedFrameSlice) && !reported.exchange(true))
+        LOGR("native present throttle: waited for a displayed frame instead of the delay loop");
+} catch (...) {
+    // An unavailable native wait leaves the original delay loop in charge.
+}
+
+void WaitAfterIdleFrame(const temp_recomp::MovieFrameWaitPass& pass, uint32_t result) noexcept try {
+#ifdef _WIN32
+    using Pass = temp_recomp::MovieFrameWaitPass;
+    if (!pass.Ready(result,Pass::Clock::now())) return;
+    static thread_local temp_recomp::FramePacingTimer<temp_recomp::Win32FrameTimerApi> timer;
+    [[maybe_unused]] const guest_execution::Park parked;
+    if (timer.Wait(Pass::Quantum)) {
+        static thread_local bool reported = false;
+        if (!reported) {
+            reported = true;
+            LOGR("native movie frame wait: original frame check found the next frame due later");
         }
     }
 #else
@@ -500,7 +544,6 @@ int64_t SetSystemTime100ns(int64_t new_time, void (*publish)()) {
         ++g_clock_generation;
         g_dispatcher_waits.WakeAll();
     }
-    g_cv.notify_all();
     g_absolute_delay_cv.notify_all();
     g_timer_cv.notify_one();
     return previous;

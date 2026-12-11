@@ -27,21 +27,11 @@ using DispatcherWaiter = temp_recomp::KernelWaitRegistration;
 temp_recomp::KernelWaitRegistry g_dispatcher_waits;
 thread_local std::condition_variable g_thread_wait_cv;
 
-bool NativeWaitsEnabled() {
-    static const bool enabled = [] {
-        const char* value = std::getenv("TEMP_RECOMP_NATIVE_WAITS");
-        return !value || std::strcmp(value, "1") == 0;
-    }();
-    return enabled;
-}
-
 void NotifyObject(Object& object) {
-    if (!NativeWaitsEnabled()) g_cv.notify_all();
     g_dispatcher_waits.NotifyObject(object, SetSignal);
 }
 
 void NotifyDispatcherAll() {
-    g_cv.notify_all();
     g_dispatcher_waits.NotifyAll(SetSignal);
 }
 } // namespace
@@ -49,6 +39,5 @@ void NotifyDispatcherAll() {
 void NotifyApc(Thread& thread) {
     // QueueApc releases apc_lock first: WaitFor takes dispatcher then apc_lock.
     std::lock_guard<std::mutex> lock(g_dispatch);
-    g_cv.notify_all();
     if (thread.dispatcher_wait) thread.dispatcher_wait->notify_one();
 }

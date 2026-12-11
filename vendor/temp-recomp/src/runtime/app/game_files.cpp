@@ -39,7 +39,8 @@ SOFTWARE.
 #include "image_symbols.h"
 #include "../../storage/game_source.h"
 
-extern const char kImageSha1[];  // exact XBE identity written by CMake
+extern const char kImageSha1[];      // exact XBE identity written by CMake
+extern const char kImageDiscPath[];  // where the XBE is on the disc, written by CMake
 
 namespace app {
 namespace {
@@ -59,11 +60,11 @@ void ReportGameSource(GameSourceEvent event, const fs::path& source, std::string
             LOGW("game: %s: %.*s", source_text, static_cast<int>(detail.size()), detail.data());
             break;
         case GameSourceEvent::ImageMissing:
-            LOGW("game: %s has no %s", source_text, IMAGE_XBE);
+            LOGW("game: %s has no %s", source_text, kImageDiscPath);
             break;
         case GameSourceEvent::ExactImage:
         case GameSourceEvent::DifferentImage:
-            LOGR("Game: %s in %s, sha1 %.*s%s", IMAGE_XBE, source_text,
+            LOGR("Game: %s in %s, sha1 %.*s%s", kImageDiscPath, source_text,
                  static_cast<int>(detail.size()), detail.data(),
                  event == GameSourceEvent::ExactImage ? "" : ", another release");
             break;
@@ -76,7 +77,7 @@ bool FindGame(GameFiles& game) {
     std::optional<fs::path> configured;
     if (const wchar_t* path = _wgetenv(L"TEMP_RECOMP_ASSETS")) configured.emplace(path);
     auto candidate = temp_recomp::storage::FindGameSource(
-        configured ? fs::path{} : ExeDir(), configured, IMAGE_XBE, kImageSha1, ReportGameSource);
+        configured ? fs::path{} : ExeDir(), configured, kImageDiscPath, kImageSha1, ReportGameSource);
     if (candidate.match == GameSourceMatch::Missing) {
         MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);
         return false;

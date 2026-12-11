@@ -82,7 +82,6 @@ inline gpu::PixelCombinerDescription DecodePixelCombiner(std::span<const uint32_
     return p;
 }
 inline void CaptureNativePixelCombiner(gpu::PixelShader& shader,bool supported){
-    static const bool requested=[] {const char* value=std::getenv("TEMP_RECOMP_NATIVE_PIXEL_COMBINERS");return !value||std::strcmp(value,"1")==0;}();
-    if(supported&&requested)shader.native_combiner=gpu::CreateNativePixelCombiner(DecodePixelCombiner(shader.def));
+    if(supported)shader.native_combiner=gpu::CreateNativePixelCombiner(DecodePixelCombiner(shader.def));
 }
 } // namespace xdk

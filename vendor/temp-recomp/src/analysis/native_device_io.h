@@ -41,4 +41,14 @@ inline bool NativePollShape(std::span<const uint8_t>b,uint32_t begin,uint32_t&id
 inline bool NativeCacheShape(std::span<const uint8_t>b,uint32_t begin){
  return b.size()==41&&begin<=UINT32_MAX-41&&NativeIoShapeHash(b)==0x11c676388330dabcull;
 }
+// The display driver's HDTV pixel clock written inline (D3D8LTCG): the clock word to the RAMDAC at the
+// register base + 0x680680, then bit 0 of +0x6806A0 flipped to latch it. Only this encoding, with ECX as
+// the register base and EAX as the value; other registers, prefixes and widths stay unsupported.
+inline bool NativeHdtvClockShape(std::span<const uint8_t>b){
+ constexpr uint8_t shape[]={0x89,0x81,0x80,0x06,0x68,0x00,0x8b,0x81,0xa0,0x06,0x68,0x00,
+                            0xf7,0xd0,0x83,0xe0,0x01,0x89,0x81,0xa0,0x06,0x68,0x00};
+ if(b.size()!=sizeof(shape))return false;
+ for(size_t i=0;i<sizeof(shape);++i)if(b[i]!=shape[i])return false;
+ return true;
+}
 }

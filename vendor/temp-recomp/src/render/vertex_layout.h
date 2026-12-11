@@ -1,4 +1,4 @@
-// Extracted from vendor/xbox-xbe-recomp/runtime/gpu/vertex_layout.h.
+// Extracted from XboxXBERecomp runtime/gpu/vertex_layout.h.
 // The existing license terms for this implementation carry forward.
 // Source-independent vertex layout and storage. No guest handles or GPU encodings.
 #pragma once
@@ -23,29 +23,38 @@ struct VertexLayoutDescription {
 // The enclosing published VertexShader must also stay immutable until consumed.
 class VertexLayout {
     const VertexLayoutDescription description_;
-    // Immutable classification replaces repeated full-descriptor comparisons.
-    const uint32_t packed_float4_;
-    static uint32_t ClassifyPackedFloat4(const VertexLayoutDescription& d) noexcept {
-        if(d.pretransformed)return 0;
-        for(unsigned i=1;i<16;++i)if(d.stream_stride[i])return 0;
-        uint32_t mask=0,offset=0;
-        for(unsigned i=0;i<16;++i){
-            const auto&a=d.inputs[i];
-            if(a.stream==-1&&a.offset==0&&a.type==VertexFormat::None)continue;
-            if(a.stream!=0||a.offset!=offset||a.type!=VertexFormat::Float4)return 0;
-            mask|=1u<<i;offset+=16;
+    // The low bits are the declared registers. One separate bit records the
+    // packed float4 classification in the same word as before.
+    const uint32_t input_flags_;
+    static constexpr uint32_t packed_flag = 0x10000u;
+
+    static uint32_t ValidateInputs(const VertexLayoutDescription& description) {
+        bool packed = !description.pretransformed;
+        for (unsigned stream = 1; stream < 16; ++stream)
+            packed &= description.stream_stride[stream] == 0;
+
+        uint32_t active = 0;
+        uint32_t offset = 0;
+        for (unsigned i = 0; i < description.inputs.size(); ++i) {
+            const auto& input = description.inputs[i];
+            const bool declared = input.type != VertexFormat::None;
+            if (uint32_t(input.type) > uint32_t(VertexFormat::Snorm111110) ||
+                input.stream < -1 || input.stream > 15 || (declared && input.stream < 0))
+                throw std::invalid_argument("Invalid native vertex layout");
+            if (declared) active |= 1u << i;
+            if (packed && (declared || input.stream != -1 || input.offset != 0)) {
+                packed = input.stream == 0 && input.offset == offset && input.type == VertexFormat::Float4;
+                offset += 16;
+            }
         }
-        return d.stream_stride[0]==offset?0x10000u|mask:0;
+        return active | ((packed && description.stream_stride[0] == offset) ? packed_flag : 0u);
     }
 public:
-    explicit VertexLayout(VertexLayoutDescription description):description_(description),packed_float4_(ClassifyPackedFloat4(description)){
-        for(const auto&a:description.inputs){
-            if(uint32_t(a.type)>uint32_t(VertexFormat::Snorm111110)||a.stream < -1||a.stream>15||
-               (a.type!=VertexFormat::None&&a.stream<0))throw std::invalid_argument("Invalid native vertex layout");
-        }
-    }
-    const VertexLayoutDescription& Description()const noexcept{return description_;}
-    bool MatchesPackedFloat4(uint16_t mask)const noexcept{return packed_float4_==(0x10000u|mask);}
+    explicit VertexLayout(VertexLayoutDescription description)
+        : description_(description), input_flags_(ValidateInputs(description_)) {}
+    const VertexLayoutDescription& Description() const noexcept { return description_; }
+    uint16_t DeclaredRegisters() const noexcept { return uint16_t(input_flags_); }
+    bool MatchesPackedFloat4(uint16_t mask) const noexcept { return input_flags_ == (packed_flag | mask); }
 };
 inline std::shared_ptr<const VertexLayout> CreateVertexLayout(VertexLayoutDescription description){
     return std::make_shared<const VertexLayout>(description);

@@ -10,11 +10,6 @@
 
 namespace kernel {
 
-inline bool NativeBufferedFieldGroupEnabled() noexcept {
-    const auto* setting = std::getenv("TEMP_RECOMP_NATIVE_BUFFERED_FIELD_GROUP");
-    return !setting || (setting[0] == '1' && setting[1] == '\0');
-}
-
 inline constinit std::atomic<bool> native_buffered_field_group_reported{false};
 
 [[gnu::cold, gnu::noinline]] inline void ReportNativeBufferedFields() {
@@ -29,9 +24,16 @@ inline constinit std::atomic<bool> native_buffered_field_group_reported{false};
     if (!stack || ctx.df) return false;
     {
         const mem::BackingLease lease;
-        if (!fields::TryRead(ctx, base, stack, recipe, [&](fields::Range range) {
-            return lease.Contains(range.address, range.size);
-        })) return false;
+        const bool default_protection = lease.PrivatePagesHaveDefaultProtection();
+        const auto can_read = [&](fields::Range range) {
+            // The restricted check already verifies commitment under this lease.
+            return default_protection ? lease.Contains(range.address, range.size)
+                                      : lease.AllowsCommittedPrivate(range.address, range.size, false);
+        };
+        const auto permitted = [&](fields::Range range, bool write) {
+            return default_protection || lease.AllowsCommittedPrivate(range.address, range.size, write);
+        };
+        if (!fields::TryRead(ctx, base, stack, recipe, can_read, permitted)) return false;
     }
     if (!native_buffered_field_group_reported.load(std::memory_order_relaxed)) [[unlikely]]
         ReportNativeBufferedFields();

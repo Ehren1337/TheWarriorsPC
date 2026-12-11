@@ -193,6 +193,7 @@ template <class Textures, class VertexInputs> struct SourceStateEffects {
             auto& color = native.rs[gpu::kRsFogColor];
             color = (value & 0xff00ff00u) | ((value & 0xffu) << 16) | ((value >> 16) & 0xffu);
             native.Mark(&color, sizeof(color));
+            fog.WriteColour(color);
             return true;
         }
         case SourceStateRoute::Shadow: {

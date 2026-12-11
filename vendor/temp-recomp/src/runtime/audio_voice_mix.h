@@ -24,6 +24,7 @@ SOFTWARE.
 // Native voice traversal and mixing adapted from the bundled DirectSound runtime.
 #pragma once
 
+#include "audio_gp_mix.h"
 #include "audio_pcm16_mix.h"
 #include "audio_route_mix.h"
 
@@ -31,6 +32,7 @@ SOFTWARE.
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <utility>
 
 namespace temp_recomp {
@@ -42,17 +44,32 @@ namespace audio_voice_detail {
 
 enum class VoiceInput { Buffer, Stream, MixBus };
 
-template<VoiceInput Input, bool Adpcm, class Access, class Voice>
-void RenderVoiceInput(Voice& v, float* out, uint32_t frames, const float* mix_input, float* routed) {
+template<VoiceInput Input, bool Adpcm, class Access, class Voice, class Output>
+void RenderVoiceInput(Voice& v, Output out, uint32_t frames, const float* mix_input, float* routed) {
     constexpr bool stream = Input == VoiceInput::Stream;
     constexpr bool mix = Input == VoiceInput::MixBus;
+    constexpr bool stereo = std::is_same_v<Output, float*>;
     float g[2][2];
-    Access::ComputeLevels(v, g);
+    [[maybe_unused]] const auto gp_sends = [&] {
+        if constexpr (stereo) {
+            Access::ComputeLevels(v, g);
+            return std::false_type{};
+        } else {
+            return v.release_remaining ? AudioGpVoiceSends{} : Access::ComputeGpSends(v);
+        }
+    }();
     float send[2];
     Access::ComputeSendLevels(v, send);
     if (v.release_remaining) {
-        std::memset(g, 0, sizeof(g));
+        if constexpr (stereo) std::memset(g, 0, sizeof(g));
         send[0] = send[1] = 0;
+    }
+    if constexpr (stereo && requires { v.envelope; }) {
+        if (v.envelope.Running()) {
+            const float gain = v.envelope.Gain();
+            for (auto& channel : g) for (auto& level : channel) level *= gain;
+            for (auto& level : send) level *= gain;
+        }
     }
     if ((mix && !mix_input) || (v.release_remaining && !v.data && !stream && !mix)) {
         const bool releasing = v.release_remaining != 0;
@@ -86,19 +103,26 @@ void RenderVoiceInput(Voice& v, float* out, uint32_t frames, const float* mix_in
     // Integer-phase, unit-rate PCM stays on source frames across packet
     // boundaries and loop wraps. Leave the ADPCM decode lookahead intact.
     const bool interpolate = mix || Adpcm || step != 1.0 || std::trunc(position) != position;
-    const bool batch_pcm16 = temp_recomp::kAudioPcm16Simd && !interpolate && !routed &&
+    [[maybe_unused]] float low_pass = 0;
+    if constexpr (stereo && requires { Access::LowPass(v); }) low_pass = Access::LowPass(v);
+    [[maybe_unused]] bool filtered = false;
+    if constexpr (stereo && requires { v.filter; }) filtered = v.filter.Audible();
+    const bool batch_pcm16 = stereo && temp_recomp::kAudioPcm16Simd && !interpolate && !routed && low_pass == 0 && !filtered &&
         !v.release_remaining && v.tag == 1 && v.bits == 16 &&
         (v.channels == 1 || v.channels == 2) && v.align == v.channels * 2;
     auto mix_pcm_span = [&](uint32_t data, uint32_t frame, uint32_t last, uint32_t& index) {
-        if (!batch_pcm16) return false;
-        const uint32_t count = std::min(frames - index, last - frame) & ~3u;
-        if (!count) return false;
-        const auto* source = Access::ReadSource(data) + frame * v.align;
-        if (v.channels == 1) temp_recomp::MixPcm16Block<1>(source, out + index * 2, count, g);
-        else temp_recomp::MixPcm16Block<2>(source, out + index * 2, count, g);
-        position += count;
-        index += count;
-        return true;
+        if constexpr (stereo) {
+            if (!batch_pcm16) return false;
+            const uint32_t count = std::min(frames - index, last - frame) & ~3u;
+            if (!count) return false;
+            const auto* source = Access::ReadSource(data) + frame * v.align;
+            if (v.channels == 1) temp_recomp::MixPcm16Block<1>(source, out + index * 2, count, g);
+            else temp_recomp::MixPcm16Block<2>(source, out + index * 2, count, g);
+            position += count;
+            index += count;
+            return true;
+        }
+        return false;
     };
     struct PublishPosition {
         double& output;
@@ -178,8 +202,25 @@ void RenderVoiceInput(Voice& v, float* out, uint32_t frames, const float* mix_in
             a += (a1 - a) * t;
             b += (b1 - b) * t;
         }
-        out[i * 2] += a * g[0][0] + b * g[1][0];
-        out[i * 2 + 1] += a * g[0][1] + b * g[1][1];
+        if constexpr (stereo && requires { v.low_pass_history; }) {
+            if (low_pass != 0) {
+                auto& last = v.low_pass_history;
+                a = last[0] = a + low_pass * (last[0] - a);
+                b = last[1] = b + low_pass * (last[1] - b);
+            }
+        }
+        if constexpr (stereo && requires { v.filter; }) {
+            if (filtered) {
+                a = v.filter.Run(0, a);
+                b = v.filter.Run(1, b);
+            }
+        }
+        if constexpr (stereo) {
+            out[i * 2] += a * g[0][0] + b * g[1][0];
+            out[i * 2 + 1] += a * g[0][1] + b * g[1][1];
+        } else {
+            gp_sends.Mix(*out, i, a, b);
+        }
         if (routed) routed[i] += a * send[0] + b * send[1];
         if constexpr (!mix) position += step;
         if (v.release_remaining && --v.release_remaining == 0) {
@@ -198,13 +239,8 @@ void RenderVoiceInput(Voice& v, float* out, uint32_t frames, const float* mix_in
     }
 }
 
-}  // namespace audio_voice_detail
-
-template<class Access, class Voice>
-void RenderAudioVoice(Voice& v, float* out, uint32_t frames, const float* mix_input, float* routed) {
-    using audio_voice_detail::RenderVoiceInput;
-    using audio_voice_detail::VoiceInput;
-    if (v.paused || v.sync || (!v.stream && !v.playing)) return;
+template<class Access, class Voice, class Output>
+void RenderAudioVoiceSpan(Voice& v, Output out, uint32_t frames, const float* mix_input, float* routed) {
     // The caller holds the voice lock, so the source kind is fixed for this call.
     if (v.stream) {
         // Configured or routed voices retain their pitch and routing checks.
@@ -225,19 +261,62 @@ void RenderAudioVoice(Voice& v, float* out, uint32_t frames, const float* mix_in
     }
 }
 
-// The caller initializes the stereo output buffer before mixing.
-template<class Access, class Voices>
-void MixAudioVoices(Voices& voices, float* output, uint32_t frames, bool has_routes) {
+template<class Access, class Voice, class Output>
+void RenderAudioVoiceTo(Voice& v, Output out, uint32_t frames, const float* mix_input, float* routed) {
+    if (v.paused || v.sync || (!v.stream && !v.playing)) return;
+    if constexpr (requires { v.held; }) if (v.held || v.release_reported) return;
+    if constexpr (std::is_same_v<Output, AudioGpMixBlock*> && requires { Access::MixSpatial(v, *out, frames, mix_input); }) {
+        if (Access::MixSpatial(v, *out, frames, mix_input)) return;
+    }
+    if constexpr (std::is_same_v<Output, float*> && requires { v.envelope; }) {
+        // Each step of the envelope has one gain.
+        for (uint32_t at = 0; v.envelope.Running();) {
+            const uint32_t count = std::min(frames - at, v.envelope.StepFramesLeft());
+            if (!count) return;
+            RenderAudioVoiceSpan<Access>(v, out + at * 2, count, mix_input ? mix_input + at : nullptr,
+                                         routed ? routed + at : nullptr);
+            at += count;
+            if (v.envelope.Advance(count)) {
+                Access::EnvelopeReleased(v);
+                return;
+            }
+            if (!v.stream && !v.playing) return;
+        }
+    }
+    RenderAudioVoiceSpan<Access>(v, out, frames, mix_input, routed);
+}
+
+template<class Access, class Voices, class Output>
+void MixVoicesTo(Voices& voices, Output output, uint32_t frames, bool has_routes) {
     using Voice = typename Voices::mapped_type;
     if (has_routes) {
         static thread_local AudioRouteMix<Voice> routes;
-        routes.Render(voices, output, frames, Access::UsesMixBus, RenderAudioVoice<Access, Voice>);
+        routes.Render(voices, output, frames, Access::UsesMixBus, RenderAudioVoiceTo<Access, Voice, Output>);
     } else {
         for (auto& entry : voices)
-            RenderAudioVoice<Access>(entry.second, output, frames, nullptr, nullptr);
+            RenderAudioVoiceTo<Access>(entry.second, output, frames, nullptr, nullptr);
     }
+}
+
+}  // namespace audio_voice_detail
+
+template<class Access, class Voice>
+void RenderAudioVoice(Voice& voice, float* output, uint32_t frames, const float* mix_input, float* routed) {
+    audio_voice_detail::RenderAudioVoiceTo<Access>(voice, output, frames, mix_input, routed);
+}
+
+// The caller initializes the stereo output buffer before mixing.
+template<class Access, class Voices>
+void MixAudioVoices(Voices& voices, float* output, uint32_t frames, bool has_routes) {
+    audio_voice_detail::MixVoicesTo<Access>(voices, output, frames, has_routes);
     for (uint32_t i = 0; i < frames * 2; ++i)
         output[i] = std::clamp(output[i], -1.0f, 1.0f);
+}
+
+template<class Access, class Voices>
+void MixAudioGpVoices(Voices& voices, AudioGpMixBlock& output, bool has_routes) {
+    output = {};
+    audio_voice_detail::MixVoicesTo<Access>(voices, &output, kAudioGpFrameSamples, has_routes);
 }
 
 }  // namespace temp_recomp

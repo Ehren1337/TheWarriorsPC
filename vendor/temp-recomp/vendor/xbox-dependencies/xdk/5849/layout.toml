@@ -60,6 +60,10 @@ CDevice_VertexProgramStart = 0x79C
 CDevice_VertexProgram = 0x10A8
 VertexProgram_Slots = 136
 VertexShader_RecordVersion = 5849
+# Direct vertex inputs (Call of Duty 3 D3DDevice_SetVertexShaderInput 0x4983B0, same 5849 library):
+CDevice_VertexInputHandle = 0xB00 # 0x4984AE stores the handle whose input rows set the attribute formats
+CDevice_VertexInputCount  = 0xB04 # 0x4984C0 stores the stream count, 0x4983D6 reads it to release the buffers
+CDevice_VertexInputs      = 0xB08 # 0x4984CC copies the 12-byte inputs {buffer, stride, offset}
 
 CDevice_FvfDepthLimit = 0x944 # scalar used by the fixed-system producer when ZEnable==2
 

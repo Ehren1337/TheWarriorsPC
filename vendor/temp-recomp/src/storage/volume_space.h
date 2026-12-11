@@ -27,9 +27,7 @@ inline VolumeSpace HostVolumeSpace(const std::filesystem::path& path, std::error
             info.free / VolumeSpace::bytes_per_unit};
 }
 
-inline VolumeSpace ImageVolumeSpace(const std::filesystem::path& path, std::error_code& error) {
-    const auto bytes = std::filesystem::file_size(path, error);
-    if (error) return {};
+constexpr VolumeSpace ImageVolumeSpace(std::uint64_t bytes) noexcept {
     constexpr auto unit = VolumeSpace::bytes_per_unit;
     // The read-only medium includes its final partial allocation unit.
     return {bytes / unit + (bytes % unit != 0), 0, 0};

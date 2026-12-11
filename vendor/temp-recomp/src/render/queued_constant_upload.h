@@ -66,8 +66,24 @@ class QueuedConstantUpload {
     const void* layout_ = nullptr;
     QueuedBankVersion version_{};
     uint64_t gpu_ = 0;
+    QueuedBankVersion whole_version_{};
+    uint64_t whole_gpu_ = 0;
+    std::shared_ptr<const void> bounded_program_;
+    QueuedBankVersion bounded_version_{};
+    uint64_t bounded_gpu_ = 0;
 
 public:
+    // Full-bank uploads are byte-for-byte identical across programs using
+    // the original binding. The active queue owner/revision proves the bytes.
+    uint64_t FindWholeBank(QueuedBankVersion version) const noexcept {
+        return version && version == whole_version_ ? whole_gpu_ : 0;
+    }
+
+    void RememberWholeBank(QueuedBankVersion version, uint64_t gpu) noexcept {
+        whole_version_ = version;
+        whole_gpu_ = version ? gpu : 0;
+    }
+
     uint64_t Find(QueuedBankVersion version, const void* program, const void* layout) const noexcept {
         return version && version == version_ && program == program_.get() && layout == layout_ ? gpu_ : 0;
     }
@@ -84,11 +100,40 @@ public:
         gpu_ = gpu;
     }
 
+    // A bounded layout is a deterministic projection of its immutable
+    // program. Keep the owner instead of a pointer to mutable plan storage.
+    uint64_t FindBoundedBank(QueuedBankVersion version, const void* program) const noexcept {
+        return version && version == bounded_version_ && program == bounded_program_.get() ? bounded_gpu_ : 0;
+    }
+
+    template<class Program>
+    void RememberBoundedBank(QueuedBankVersion version, const std::shared_ptr<const Program>& program,
+                             uint64_t gpu) noexcept {
+        if (!version || !program || !gpu) {
+            ClearBoundedBank();
+            return;
+        }
+        if (bounded_program_.get() != program.get()) bounded_program_ = program;
+        bounded_version_ = version;
+        bounded_gpu_ = gpu;
+    }
+
+private:
+    void ClearBoundedBank() noexcept {
+        bounded_program_.reset();
+        bounded_version_ = {};
+        bounded_gpu_ = 0;
+    }
+
+public:
     void Clear() noexcept {
         gpu_ = 0;
         program_.reset();
         layout_ = nullptr;
         version_ = {};
+        whole_version_ = {};
+        whole_gpu_ = 0;
+        ClearBoundedBank();
     }
 };
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -16,12 +17,24 @@ constexpr uint32_t FileQueryInformationBytes(uint32_t information_class) noexcep
     switch (information_class) {
         case 4: return 0x28; // FileBasicInformation
         case 5: return 0x18; // FileStandardInformation
+        case 6: return 8;    // FileInternalInformation
         case 14: return 8;   // FilePositionInformation
         case 16: return 4;   // FileModeInformation
         case 22: return 4;   // FileAlignmentInformation
         case 34: return 0x38; // FileNetworkOpenInformation
         default: return 0;
     }
+}
+
+// The Xbox file systems give out the address of the open file's record: one
+// nonzero value per file, the same for every handle of it. Names ignore case.
+constexpr uint64_t FileIndexNumber(std::string_view path) noexcept {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (char c : path) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        hash = (hash ^ uint8_t(c)) * 0x100000001B3ull;
+    }
+    return hash | 1;
 }
 
 #ifdef _WIN32

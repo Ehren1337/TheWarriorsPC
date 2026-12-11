@@ -160,3 +160,7 @@ or unmapped graphs before native publication;queued states own copied values.
 Focused original CPU/math comparisons and direct/threaded full-target GPU
 comparisons qualify this boundary. They do not prove every older fixed-function
 state,two-sided back materials,or full game visual fidelity.
+
+Libraries one step away are read with this table where the bodies match: a title
+with D3D8 3925 and DSOUND 3936 reaches gameplay. The rows for the CRI ADX lock
+functions, SwitchToFiber and DeleteFiber came from it.

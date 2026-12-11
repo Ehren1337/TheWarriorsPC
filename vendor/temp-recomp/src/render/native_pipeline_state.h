@@ -30,7 +30,9 @@ SOFTWARE.
 namespace gpu {
 enum class BlendFactor : uint32_t { Zero, One, SourceColor, InvSourceColor, SourceAlpha, InvSourceAlpha,
     DestAlpha, InvDestAlpha, DestColor, InvDestColor, SourceAlphaSaturate, Constant, InvConstant };
-enum class BlendOperation : uint32_t { Add, Subtract, ReverseSubtract, Min, Max };
+// AddSigned and ReverseSubtractSigned are the console's own: the source's bytes are two's complement (0xFF is
+// -1/255), both factors are ignored, and the unsigned target's result is clamped to 0 to 1.
+enum class BlendOperation : uint32_t { Add, Subtract, ReverseSubtract, Min, Max, AddSigned, ReverseSubtractSigned };
 enum class CompareFunction : uint32_t { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always };
 enum class StencilOperation : uint32_t { Keep, Zero, Replace, IncrementClamp, DecrementClamp, Invert, IncrementWrap, DecrementWrap };
 enum class CullMode : uint32_t { None, Clockwise, CounterClockwise };

@@ -41,6 +41,7 @@ namespace temp_recomp::xbox_texture {
 
 using gpu::FormatInfo;
 using gpu::Host;
+using gpu::HostStorage;
 using gpu::TextureDesc;
 
 namespace detail {
@@ -267,6 +268,35 @@ inline float DepthTexel(uint32_t fmt, const uint8_t* p) {
     return std::bit_cast<float>(0x3c000000u + (uint32_t(texel) << 11)) / 511.9375f;
 }
 
+// One texel of a DXT1, DXT3 or DXT5 block, as B G R A.
+inline void BlockTexel(Host format, const uint8_t* block, uint32_t x, uint32_t y, uint8_t* o) {
+    const uint32_t at = y * 4 + x;
+    const uint8_t* color = block + (format == Host::BC1 ? 0 : 8);
+    uint16_t c[2];
+    uint32_t picks;
+    std::memcpy(c, color, sizeof(c));
+    std::memcpy(&picks, color + 4, sizeof(picks));
+    const uint32_t pick = picks >> at * 2 & 3;
+    const bool four = format != Host::BC1 || c[0] > c[1];
+    const std::array<int, 3> first{Expand5(c[0] & 31), Expand6(c[0] >> 5 & 63), Expand5(c[0] >> 11)};
+    const std::array<int, 3> second{Expand5(c[1] & 31), Expand6(c[1] >> 5 & 63), Expand5(c[1] >> 11)};
+    for (size_t i = 0; i < 3; ++i) {
+        const int a = first[i], b = second[i];
+        o[i] = uint8_t(pick == 0 ? a : pick == 1 ? b : pick == 2 ? (four ? (2 * a + b) / 3 : (a + b) / 2) : four ? (a + 2 * b) / 3 : 0);
+    }
+    if (format == Host::BC1) {
+        o[3] = !four && pick == 3 ? 0 : 255;
+    } else if (format == Host::BC2) {
+        o[3] = uint8_t((block[at / 2] >> at % 2 * 4 & 15) * 17);
+    } else {
+        uint64_t bits;
+        std::memcpy(&bits, block, sizeof(bits));
+        const int a = block[0], b = block[1], step = int(bits >> (16 + at * 3) & 7);
+        o[3] = uint8_t(step == 0 ? a : step == 1 ? b : a > b ? ((8 - step) * a + (step - 1) * b) / 7
+                     : step == 6 ? 0 : step == 7 ? 255 : ((6 - step) * a + (step - 1) * b) / 5);
+    }
+}
+
 inline uint32_t EncodedLevelSize(const TextureDesc& d, const FormatInfo& format, uint32_t level) {
     const uint32_t w = std::max(d.width >> level, 1u);
     const uint32_t h = std::max(d.height >> level, 1u);
@@ -291,6 +321,29 @@ inline uint64_t BlockMipOffset2D(uint32_t width, uint32_t height, uint32_t level
     const uint32_t blocks = 4 * ((first - after_quarters) / 3)
         + 2 * (after_quarters - after_halves) + (level - quartered - halved);
     return uint64_t(blocks) * block_bytes;
+}
+
+// A 2x2 tile has four contiguous indices in row order.
+inline void DecodePaletteTiles(uint8_t* output, const uint8_t* source, const uint32_t* palette,
+                               uint32_t width, uint32_t height, uint32_t x_mask, uint32_t y_mask) noexcept {
+    constexpr uint32_t tile_side = 2;
+    constexpr uint32_t tile_mask = tile_side * tile_side - 1;
+    x_mask &= ~tile_mask;
+    y_mask &= ~tile_mask;
+    const auto pitch = size_t(width) * 4;
+    uint32_t morton_y = 0;
+    for (uint32_t y = 0; y < height; y += tile_side, morton_y = NextMortonCoordinate(morton_y, y_mask)) {
+        uint32_t morton_x = 0;
+        for (uint32_t x = 0; x < width; x += tile_side, morton_x = NextMortonCoordinate(morton_x, x_mask)) {
+            const auto* tile = source + (morton_x | morton_y);
+            auto* destination = output + y * pitch + size_t(x) * 4;
+            const std::array colors{palette[tile[0]], palette[tile[1]],
+                                    palette[tile[2]], palette[tile[3]]};
+            constexpr size_t row_bytes = 2 * sizeof(uint32_t);
+            std::memcpy(destination, colors.data(), row_bytes);
+            std::memcpy(destination + pitch, colors.data() + 2, row_bytes);
+        }
+    }
 }
 
 } // namespace detail
@@ -368,7 +421,7 @@ inline bool BorrowTextureLevel(const TextureDesc& d, uint32_t level, uint32_t fa
     const FormatInfo& f = Format(d.format);
     bool blocks = f.compressed && (d.format == 0x0C || d.format == 0x0E || d.format == 0x0F);
     bool bgra = d.linear && d.depth == 1 && d.format == 0x12;
-    if ((!blocks && !bgra) || !d.width || !d.height || !d.depth || d.levels == 0 || d.levels > 15 ||
+    if ((!blocks && !bgra) || (blocks && HostStorage(d, f) != f.host) || !d.width || !d.height || !d.depth || d.levels == 0 || d.levels > 15 ||
         level >= d.levels || face >= (d.cube ? 6u : 1u) || d.width > 32768 || d.height > 32768 || d.depth > 2048)
         return false;
     uint64_t offset = 0;
@@ -392,6 +445,7 @@ inline bool BorrowTextureLevel(const TextureDesc& d, uint32_t level, uint32_t fa
     uint32_t w = d.linear ? d.width : std::max(d.width >> level, 1u);
     uint32_t h = d.linear ? d.height : std::max(d.height >> level, 1u);
     uint32_t slices = d.linear ? 1u : std::max(d.depth >> level, 1u);
+    if (blocks && slices > 1) return false;  // the slices interleave, DecodeLevel separates them
     uint32_t row_bytes = blocks ? ((w + 3) / 4) * f.bits : w * 4;
     uint32_t rows = blocks ? (h + 3) / 4 : h;
     uint32_t pitch = blocks ? row_bytes : d.pitch;
@@ -411,8 +465,34 @@ inline void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, con
     const uint8_t* src = guest + (d.cube ? face * xbox_texture::FaceSize(d) : 0) + xbox_texture::LevelOffset(d, level);
     if (f.compressed) {
         uint32_t bw = std::max(1u, (w + 3) / 4), bh = std::max(1u, (h + 3) / 4);
+        if (HostStorage(d, f) == Host::BGRA8) {
+            row_pitch = w * 4;
+            out.resize(size_t(row_pitch) * h * z);
+            uint8_t* o = out.data();
+            for (uint32_t slice = 0; slice < z; ++slice) {
+                const uint32_t first = slice & ~3u, group = std::min(z - first, 4u);
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x, o += 4) {
+                        const size_t block = size_t(first) * bw * bh + size_t(y / 4 * bw + x / 4) * group + (slice - first);
+                        detail::BlockTexel(f.host, src + block * f.bits, x & 3, y & 3, o);
+                    }
+            }
+            return;
+        }
         row_pitch = bw * f.bits;
-        out.assign(src, src + size_t(row_pitch) * bh * z);
+        if (z == 1) {
+            out.assign(src, src + size_t(row_pitch) * bh);
+            return;
+        }
+        // A volume keeps the blocks of up to four neighbouring slices together.
+        const size_t slice_bytes = size_t(row_pitch) * bh;
+        out.resize(slice_bytes * z);
+        for (uint32_t first = 0; first < z; first += 4) {
+            const uint32_t group = std::min(z - first, 4u);
+            for (size_t at = 0; at < slice_bytes; at += f.bits)
+                for (uint32_t slice = first; slice < first + group; ++slice, src += f.bits)
+                    std::memcpy(&out[slice * slice_bytes + at], src, f.bits);
+        }
         return;
     }
     if (f.host == Host::R32F) {
@@ -464,6 +544,10 @@ inline void DecodeLevel(const TextureDesc& d, uint32_t level, uint32_t face, con
     SwizzleMasks(w, h, z, mx, my, mz);
     uint8_t* output = out.data();
     if (d.format == 0x0B && palette) {
+        if (z == 1 && w >= 2 && h >= 2 && std::has_single_bit(w) && std::has_single_bit(h)) {
+            detail::DecodePaletteTiles(output, src, palette, w, h, mx, my);
+            return;
+        }
         temp_recomp::WalkMortonTexels(w, h, z, mx, my, mz, [&](uint32_t offset) {
             std::memcpy(output, &palette[src[offset]], 4);
             output += 4;

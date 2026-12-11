@@ -1,4 +1,4 @@
-// Extracted from vendor/xbox-xbe-recomp/runtime/kernel/memory.cpp.
+// Extracted from XboxXBERecomp runtime/kernel/memory.cpp.
 // SPDX-License-Identifier: MIT
 //
 // Copyright (c) 2026 TGP482
@@ -101,10 +101,36 @@ public:
         Coalesce(free_.emplace(address, size).first);
     }
 
-    // Prepare the free-list node before asking the owner to release backing.
-    // The caller's lock keeps this range private until the predicate succeeds.
+    // A neighboring free node can absorb the returned extent after backing
+    // releases. Isolated extents still need a node before the backing call,
+    // so an allocation failure cannot leave a decommitted reservation in use.
     template<class ReleaseBacking>
     bool ReleaseIf(uint32_t address, uint32_t size, ReleaseBacking&& release_backing) {
+        // Small free lists cover releases at the edges of active allocations.
+        // Keep the existing insertion path for fragmented address spaces.
+        if (free_.size() <= 2) {
+            const auto next = free_.lower_bound(address);
+            if (next != free_.end() && next->first == address)
+                throw std::logic_error("Address range is already free");
+
+            const auto previous = next == free_.begin() ? free_.end() : std::prev(next);
+            const bool joins_previous = previous != free_.end() &&
+                uint64_t(previous->first) + previous->second == address;
+            const bool joins_next = next != free_.end() && uint64_t(address) + size == next->first;
+            if (joins_previous || joins_next) {
+                if (!release_backing()) return false;
+                if (joins_previous) {
+                    previous->second += size;
+                    if (joins_next) {
+                        previous->second += next->second;
+                        free_.erase(next);
+                    }
+                } else {
+                    MoveFreeStart(next, address, size + next->second);
+                }
+                return true;
+            }
+        }
         const auto [range, inserted] = free_.emplace(address, size);
         if (!inserted) throw std::logic_error("Address range is already free");
         try {
@@ -162,14 +188,18 @@ private:
             if (right) free_.emplace(uint32_t(end), right);
             range->second = start - range->first;
         } else if (right) {
-            const auto next = std::next(range);
-            auto tail = free_.extract(range);
-            tail.key() = uint32_t(end);
-            tail.mapped() = right;
-            free_.insert(next, std::move(tail));
+            MoveFreeStart(range, uint32_t(end), right);
         } else {
             free_.erase(range);
         }
+    }
+
+    void MoveFreeStart(Map::iterator range, uint32_t start, uint32_t size) {
+        const auto next = std::next(range);
+        auto node = free_.extract(range);
+        node.key() = start;
+        node.mapped() = size;
+        free_.insert(next, std::move(node));
     }
 
     void Take(Map::iterator range, uint32_t address, uint32_t size) {

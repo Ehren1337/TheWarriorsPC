@@ -38,6 +38,9 @@ namespace temp_recomp {
 // distinct from live target identities. Advance revision for every replacement
 // of that identity, including replacements queued during the same frame.
 class ImageRecord final : private gpu::ImageReader {
+    friend class DrawRecord;
+    friend std::shared_ptr<const ImageRecord> CaptureCpuImage(const gpu::ImageView&, const gpu::PaletteView&,
+                                                              uint32_t, uint64_t, size_t);
     // Serialized identity/revision belong to one capture. The renderer also
     // needs a live version token because another capture can reuse both keys
     // and the allocator can recycle this reader's address.
@@ -52,7 +55,13 @@ class ImageRecord final : private gpu::ImageReader {
 
     gpu::ImageView view_;
     std::vector<uint8_t> bytes_;
+    std::weak_ptr<const ImageRecord> allocation_;
     uint64_t signature_=1469598103934665603ull;
+    bool HasOwnAllocation(const std::shared_ptr<const ImageRecord>& owner) const noexcept {
+        // Callers can also pass an alias into a bundle of images. That
+        // control block does not uniquely identify this image allocation.
+        return owner.use_count() && !allocation_.owner_before(owner) && !owner.owner_before(allocation_);
+    }
     gpu::ImageSignature Signature(const gpu::ImageView&)const override{return {signature_,0};}
     bool Level(const gpu::ImageView&,uint32_t face,uint32_t level,const uint32_t*,bool,
                std::vector<uint8_t>&,ImageRows& rows,bool& borrowed)const override{
@@ -118,6 +127,8 @@ public:
 };
 inline std::shared_ptr<const ImageRecord> CaptureCpuImage(const gpu::ImageView&source,
     const gpu::PaletteView&palette,uint32_t identity,uint64_t revision,size_t limit=ImageRecord::DefaultLimit){
-    return std::make_shared<const ImageRecord>(source,palette,identity,revision,limit);
+    auto image = std::make_shared<ImageRecord>(source, palette, identity, revision, limit);
+    image->allocation_ = image;
+    return image;
 }
 } // namespace temp_recomp

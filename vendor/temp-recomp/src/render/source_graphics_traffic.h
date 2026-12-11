@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 namespace temp_recomp {
@@ -48,28 +49,66 @@ inline SourceGraphicsSnapshot TakeSourceGraphics() {
 // Disabled instantiation reads no clock, atomics, guest state or GPU data.
 template<bool Enabled,class Clock=std::chrono::steady_clock>
 class SourceGraphicsScope {
+
     SourceGraphicsSnapshot values_{};
+    // A drain usually updates only a few categories. Publish them in index order.
+    std::array<uint64_t, (kSourceGraphicsMetrics + 63) / 64> touched_{};
+
     typename Clock::time_point begin_{};
-    bool timed_=false;
+    bool timed_ = false;
+
+    void Touch(unsigned index) {
+        touched_[index / 64] |= uint64_t{1} << (index % 64);
+    }
 public:
     explicit SourceGraphicsScope(bool timed) {
-        if constexpr(Enabled){timed_=timed;if(timed_)begin_=Clock::now();}
+        if constexpr (Enabled) {
+            timed_ = timed;
+            if (timed_) begin_ = Clock::now();
+        }
     }
-    void Add(SourceGraphicsMetric metric,uint64_t value=1) {
-        if constexpr(Enabled)values_[unsigned(metric)]+=value;
+    void Add(SourceGraphicsMetric metric, uint64_t value = 1) {
+        if constexpr (Enabled) {
+            const auto index = unsigned(metric);
+            values_[index] += value;
+            Touch(index);
+        }
     }
     void ConstantPacket(uint32_t words) {
-        if constexpr(Enabled) {
+        if constexpr (Enabled) {
             Add(SourceGraphicsMetric::ConstantPackets);
-            Add(SourceGraphicsMetric::ConstantWords,words);
+            Add(SourceGraphicsMetric::ConstantWords, words);
             Add(ConstantPacketSizeMetric(words));
         }
     }
     ~SourceGraphicsScope() {
-        if constexpr(Enabled){
-            if(timed_)values_[unsigned(SourceGraphicsMetric::WalkNanoseconds)]=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-begin_).count());
-            for(unsigned n=0;n<values_.size();++n)if(values_[n])g_source_graphics[n].fetch_add(values_[n],std::memory_order_relaxed);
+        if constexpr (Enabled) {
+            if (timed_) {
+                const auto index = unsigned(SourceGraphicsMetric::WalkNanoseconds);
+                values_[index] = uint64_t(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin_).count());
+                Touch(index);
+            }
+            for (unsigned word = 0; word < touched_.size(); ++word) {
+                auto bits = touched_[word];
+                while (bits) {
+                    const auto index = word * 64 + std::countr_zero(bits);
+                    RecordSourceGraphics(SourceGraphicsMetric(index), values_[index]);
+                    bits &= bits - 1;
+                }
+            }
         }
     }
 };
+
+// Normal command processing has no profiling state.
+template<class Clock>
+class SourceGraphicsScope<false, Clock> {
+public:
+    explicit SourceGraphicsScope(bool) noexcept {}
+    void Add(SourceGraphicsMetric, uint64_t = 1) noexcept {}
+    void ConstantPacket(uint32_t) noexcept {}
+};
+
+
 }

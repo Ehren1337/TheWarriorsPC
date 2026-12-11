@@ -3,7 +3,7 @@
 #pragma once
 #include "inline_constant_update.h"
 #include "source_address_span.h"
-#include "runtime/uniform_record.h"
+#include "uniform_record.h"
 namespace temp_recomp {
 // As with Normalize64MiBAddressSpan,the supplied address model must be unit
 // stride within each 64MiB region. A contained span therefore needs one mapping;

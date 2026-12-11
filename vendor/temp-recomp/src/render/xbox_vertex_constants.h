@@ -28,11 +28,6 @@ SOFTWARE.
 #include <stdexcept>
 
 namespace gpu {
-// Default to the validated immutable per-program constant layout. Explicit 0
-// retains full-bank uploads for comparisons; malformed selectors stay disabled.
-inline bool UsePackedVertexConstants(const char* value) noexcept {
-    return !value || !*value || (value[0] == '1' && value[1] == '\0');
-}
 // Immutable program-local packing. Relative/unknown reads retain all192 vectors.
 // Plans contain no values, guest addresses, backend resources or global cache.
 class VertexConstantLayout {

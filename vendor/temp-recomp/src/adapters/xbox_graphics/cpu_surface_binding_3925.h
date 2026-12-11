@@ -26,6 +26,7 @@ SOFTWARE.
 
 #include "simple_state.h"
 #include "surface_binding_record_3925.h"
+#include "surface_sample_scale.h"
 #include "../../render/native_graphics_state.h"
 
 #include <span>
@@ -102,18 +103,21 @@ bool ConsumeCpuTargetPacket3925(gpu::State& state, std::span<uint32_t, simple::k
             color_entry, depth_entry, io.ReadWord(memory.render_states + multisample_field),
             rt == memory.device + display_surface);
 
-        const auto validate_backing = [&](const gpu::Surface& target, uint8_t entry) {
+        const auto validate_backing = [&](const gpu::Surface& target, uint8_t entry, bool colour) {
             const auto pitch = SurfacePitch3925(record(target), entry);
             const auto height = target.size ? ((target.size >> 12) & 0xfff) + 1 : 1u << ((target.format >> 24) & 15);
             const uint64_t bytes = uint64_t(pitch) * height;
-            if (!pitch || pitch > 0xffff || !bytes || bytes > memory.physical_bytes ||
-                target.data < memory.kernel_bytes || (target.data & 63) ||
+            if (!pitch || pitch > 0xffff || !bytes || bytes > memory.physical_bytes)
+                throw std::invalid_argument("Unmapped older target allocation");
+            // A colour surface at address 0 has no memory: depth-only passes bind one with colour writes off.
+            if (colour && !target.data) return;
+            if (target.data < memory.kernel_bytes || (target.data & 63) ||
                 uint64_t(target.data) + bytes > memory.physical_bytes ||
                 !io.ContainsPhysical(target.data, uint32_t(bytes)))
                 throw std::invalid_argument("Unmapped older target allocation");
         };
-        validate_backing(color, color_entry);
-        if (zs) validate_backing(depth, depth_entry);
+        validate_backing(color, color_entry, true);
+        if (zs) validate_backing(depth, depth_entry, false);
     }
 
     if (binding && values != expected.binding) return false;
@@ -133,6 +137,7 @@ bool ConsumeCpuTargetPacket3925(gpu::State& state, std::span<uint32_t, simple::k
         state.zs = depth;
         state.Mark(&state.zs, sizeof(state.zs));
     }
+    if (format) PublishSurfaceSamples(state, SurfaceSampleScale(values[0]));
     for (uint32_t n = 0; n < words; ++n) readback[((head & 0x1ffc) / 4) + n] = values[n];
     layout_changed = false;
     return true;

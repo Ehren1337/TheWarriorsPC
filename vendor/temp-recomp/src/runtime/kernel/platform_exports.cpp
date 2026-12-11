@@ -77,6 +77,7 @@ SOFTWARE.
 #if defined(TEMP_RECOMP_EMBED_KERNEL_EXPORTS) && !defined(TEMP_RECOMP_LINK_KERNEL_BOOT_DATA)
 #include "../guest_time.h"
 #include "../kernel_boot_data.h"
+#include "../shutdown_state.h"
 #include "../xbox_retail_public_key.h"
 #endif
 #if defined(TEMP_RECOMP_EMBED_KERNEL_EXPORTS) && !defined(TEMP_RECOMP_LINK_KERNEL_MEMORY_EXPORTS)

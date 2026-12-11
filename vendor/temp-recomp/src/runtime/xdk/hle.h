@@ -31,6 +31,7 @@ SOFTWARE.
 
 #include "image_symbols.h"
 #include "../core/profile.h"
+#include "../frame_pause.h"
 #include "../cpu/x86_ops.h"
 #include "../guest_dispatch.h"
 #include "../kernel_export_abi.h"
@@ -51,17 +52,25 @@ SOFTWARE.
 namespace hle {
 // unused means the reviewed LTCG library consumes no value for that API slot.
 // Reading it is an error, not a fabricated zero or a stack/register guess.
-enum Loc : uint8_t { stack, eax, ecx, edx, ebx, esi, edi, ebp, unused };
+// viewport is no API argument: a stack slot the reviewed library added, the D3DVIEWPORT8 it applies when the call is
+// done. Callers in the title pass their own; a host call passes the whole target, as the API call without it sets.
+enum Loc : uint8_t { stack, eax, ecx, edx, ebx, esi, edi, ebp, unused, viewport };
 constexpr int kMaxArgs = 16;
+constexpr uint8_t kNoSlot = 0xff;
 struct Map {
     bool mapped = false;
     uint8_t n = 0, pops = 0;  // API arguments, stack slots the callee pops
     uint8_t loc[kMaxArgs] = {}, slot[kMaxArgs] = {};
+    uint8_t viewport_slot = kNoSlot;
 };
 constexpr Map Make(std::initializer_list<Loc> locs) {
     Map m;
     m.mapped = true;
     for (Loc l : locs) {
+        if (l == viewport) {
+            m.viewport_slot = m.pops++;
+            continue;
+        }
         m.loc[m.n] = l;
         m.slot[m.n++] = m.pops;
         if (l == stack) m.pops++;
@@ -108,13 +117,22 @@ struct Args {
 inline uint32_t Call(X86Context& ctx, uint32_t fn, const Map& m, std::initializer_list<uint32_t> args) {
     if (args.size() != m.n) x86_trap(ctx, fn, "host call and [abi] map differ in argument count");
     uint32_t saved[8] = {0, ctx.eax, ctx.ecx, ctx.edx, ctx.ebx, ctx.esi, ctx.edi, ctx.ebp};
-    uint32_t pushed[kMaxArgs] = {}, n = 0, i = 0;
+    uint32_t pushed[kMaxArgs + 1] = {}, i = 0;
     for (uint32_t v : args) {
-        if (m.loc[i] == stack) pushed[n++] = v;
+        if (m.loc[i] == stack) pushed[m.slot[i]] = v;
         else if (m.loc[i] != unused) ctx.*kReg[m.loc[i]] = v;
         i++;
     }
-    uint32_t r = ::kernel::CallGuest(ctx, fn, pushed, n);
+    const uint32_t esp = ctx.esp;
+    if (m.viewport_slot != kNoSlot) {
+        // X, Y, Width, Height, MinZ, MaxZ: the library clamps the size to the target
+        static constexpr uint32_t kWholeTarget[6] = {0, 0, 0x7fffffff, 0x7fffffff, 0, 0x3f800000};
+        ctx.esp -= sizeof(kWholeTarget);
+        for (uint32_t k = 0; k < 6; k++) ::kernel::W32(ctx.esp + 4 * k, kWholeTarget[k]);
+        pushed[m.viewport_slot] = ctx.esp;
+    }
+    uint32_t r = ::kernel::CallGuest(ctx, fn, pushed, m.pops);
+    ctx.esp = esp;
     for (int k = 1; k < 8; k++) ctx.*kReg[k] = saved[k];
     return r;
 }
@@ -132,6 +150,7 @@ inline uint32_t Call(X86Context& ctx, uint32_t fn, const Map& m, std::initialize
     static uint32_t fn(X86Context& ctx, const A& a);     \
     X86_FUNC(guest) {                                    \
         (void)base;                                      \
+        const ::temp_recomp::FramePause::GuestEntry entry; \
         TEMP_XBE_HLE_ZONE(#fn);                             \
         A args{ctx};                                     \
         uint32_t r = fn(ctx, args);                      \
@@ -163,7 +182,10 @@ inline uint32_t Call(X86Context& ctx, uint32_t fn, const Map& m, std::initialize
     X86_EXTERN_FUNC(orig);                           \
     static void fn(X86Context& ctx, const A& a);     \
     X86_FUNC(guest) {                                \
-        fn(ctx, A{ctx});                             \
+        {                                            \
+            const ::temp_recomp::FramePause::GuestEntry entry; \
+            fn(ctx, A{ctx});                         \
+        }                                            \
         orig(ctx, base);                             \
     }                                                \
     static void fn([[maybe_unused]] X86Context& ctx, [[maybe_unused]] const A& a)

@@ -73,7 +73,7 @@ static bool EnvSet(const char* name) {
 // Test drivers and profiling runs read the log file, so they keep it.
 static bool DiagnosticRun() {
     return EnvSet("TEMP_RECOMP_LOG_FILE") || EnvSet("TEMP_RECOMP_VERBOSE_LOG") || EnvSet("XBE_PERF") ||
-           EnvSet("TEMP_RECOMP_PAD_SCRIPT") || EnvSet("XBE_CAPTURE_DIR");
+           EnvSet("TEMP_RECOMP_PAD_SCRIPT") || EnvSet("XBE_SYNC_REPORT");
 }
 
 static bool StderrIsConsole() {

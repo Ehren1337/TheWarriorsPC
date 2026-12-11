@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -108,7 +109,7 @@ struct Image {
     bool Parse(std::vector<uint8_t> data, std::string& error) {
         Image parsed;
         parsed.file = std::move(data);
-        if (!parsed.ParseOwned(error)) return false;
+        if (!parsed.ParseMetadata(parsed.file, error)) return false;
         *this = std::move(parsed);
         return true;
     }
@@ -118,43 +119,54 @@ private:
         return address >= start && address - start < length;
     }
 
+    static bool Backed(std::span<const uint8_t> bytes, uint64_t offset, uint64_t count) {
+        return offset <= bytes.size() && count <= bytes.size() - offset;
+    }
+
     bool Backed(uint64_t offset, uint64_t count) const {
-        return offset <= file.size() && count <= file.size() - offset;
+        return Backed(file, offset, count);
     }
 
-    uint16_t HalfWord(std::size_t offset) const {
-        return uint16_t(file[offset] | (uint16_t(file[offset + 1]) << 8));
+    static uint16_t HalfWord(std::span<const uint8_t> bytes, size_t offset) {
+        return uint16_t(bytes[offset] | (uint16_t(bytes[offset + 1]) << 8));
     }
 
-    uint32_t Word(std::size_t offset) const {
-        return HalfWord(offset) | (uint32_t(HalfWord(offset + 2)) << 16);
+    static uint32_t Word(std::span<const uint8_t> bytes, size_t offset) {
+        return HalfWord(bytes, offset) | (uint32_t(HalfWord(bytes, offset + 2)) << 16);
     }
 
-    bool TableBacked(uint32_t address, uint32_t count, uint32_t record_size) const {
-        return !count || (address >= base && Backed(address - base, uint64_t(count) * record_size));
-    }
+    uint32_t Word(size_t offset) const { return Word(file, offset); }
 
-    bool ParseOwned(std::string& error) {
+protected:
+    // Parse metadata into an unpublished object. The caller keeps ownership
+    // of the raw bytes and moves this object into place only on success.
+    bool ParseMetadata(std::span<const uint8_t> bytes, std::string& error) {
+        const auto backed = [bytes](uint64_t offset, uint64_t count) { return Backed(bytes, offset, count); };
+        const auto word = [bytes](size_t offset) { return Word(bytes, offset); };
+        const auto half_word = [bytes](size_t offset) { return HalfWord(bytes, offset); };
+        const auto table_backed = [this, &backed](uint32_t address, uint32_t count, uint32_t record_size) {
+            return !count || (address >= base && backed(address - base, uint64_t(count) * record_size));
+        };
         constexpr uint32_t header_minimum = 0x180;
         const auto fail = [&](const char* message) {
             error = message;
             return false;
         };
-        if (!Backed(0, header_minimum) || std::memcmp(file.data(), "XBEH", 4))
+        if (!backed(0, header_minimum) || std::memcmp(bytes.data(), "XBEH", 4))
             return fail("not an XBE");
-        base = Word(0x104);
-        header_size = Word(0x108);
-        image_size = Word(0x10C);
-        if (header_size < header_minimum || !Backed(0, header_size))
+        base = word(0x104);
+        header_size = word(0x108);
+        image_size = word(0x10C);
+        if (header_size < header_minimum || !backed(0, header_size))
             return fail("XBE header range exceeds file");
-        cert = Word(0x118);
-        const auto section_count = Word(0x11C), section_table = Word(0x120);
-        init_flags = Word(0x124);
-        const auto encoded_entry = Word(0x128), encoded_thunk = Word(0x158);
-        tls_addr = Word(0x12C);
-        stack_commit = Word(0x130);
-        heap_reserve = Word(0x134);
-        heap_commit = Word(0x138);
+        cert = word(0x118);
+        const auto section_count = word(0x11C), section_table = word(0x120);
+        init_flags = word(0x124);
+        const auto encoded_entry = word(0x128), encoded_thunk = word(0x158);
+        tls_addr = word(0x12C);
+        stack_commit = word(0x130);
+        heap_reserve = word(0x134);
+        heap_commit = word(0x138);
         const auto decode = [&](uint32_t entry_key, uint32_t thunk_key) {
             const auto decoded_entry = encoded_entry ^ entry_key;
             const auto decoded_thunk = encoded_thunk ^ thunk_key;
@@ -168,22 +180,22 @@ private:
             debug = true;
         }
 
-        if (!TableBacked(section_table, section_count, 56)) return fail("XBE section table exceeds file");
+        if (!table_backed(section_table, section_count, 56)) return fail("XBE section table exceeds file");
         sections.reserve(section_count);
         for (uint32_t i = 0; i < section_count; ++i) {
             const std::size_t offset = std::size_t(section_table - base) + std::size_t(i) * 56;
             Section section;
-            section.flags = Word(offset);
-            section.va = Word(offset + 4);
-            section.vsize = Word(offset + 8);
-            section.raw = Word(offset + 12);
-            section.rsize = Word(offset + 16);
-            if (section.rsize && !Backed(section.raw, section.rsize))
+            section.flags = word(offset);
+            section.va = word(offset + 4);
+            section.vsize = word(offset + 8);
+            section.raw = word(offset + 12);
+            section.rsize = word(offset + 16);
+            if (section.rsize && !backed(section.raw, section.rsize))
                 return fail("XBE section payload exceeds file");
-            const auto name_address = Word(offset + 20);
+            const auto name_address = word(offset + 20);
             if (Within(name_address, base, header_size)) {
                 const auto name_offset = name_address - base;
-                const auto* name = reinterpret_cast<const char*>(file.data() + name_offset);
+                const auto* name = reinterpret_cast<const char*>(bytes.data() + name_offset);
                 const auto* end = static_cast<const char*>(std::memchr(name, 0, header_size - name_offset));
                 if (!end) return fail("unterminated XBE section name");
                 section.name.assign(name, end);
@@ -191,26 +203,26 @@ private:
             sections.push_back(std::move(section));
         }
 
-        const auto library_count = Word(0x160), library_table = Word(0x164);
+        const auto library_count = word(0x160), library_table = word(0x164);
         if (library_table) {
-            if (!TableBacked(library_table, library_count, 16)) return fail("XBE library table exceeds file");
+            if (!table_backed(library_table, library_count, 16)) return fail("XBE library table exceeds file");
             libraries.reserve(library_count);
             for (uint32_t i = 0; i < library_count; ++i) {
                 const std::size_t offset = std::size_t(library_table - base) + std::size_t(i) * 16;
                 char name[9] = {};
-                std::memcpy(name, file.data() + offset, 8);
-                libraries.push_back({name, HalfWord(offset + 8), HalfWord(offset + 10),
-                                     HalfWord(offset + 12), HalfWord(offset + 14)});
+                std::memcpy(name, bytes.data() + offset, 8);
+                libraries.push_back({name, half_word(offset + 8), half_word(offset + 10),
+                                     half_word(offset + 12), half_word(offset + 14)});
             }
         }
 
-        if (cert >= base && Backed(cert - base, 12)) title_id = Word(std::size_t(cert - base) + 8);
+        if (cert >= base && backed(cert - base, 12)) title_id = word(std::size_t(cert - base) + 8);
         const auto tls_offset = tls_addr ? Offset(tls_addr) : -1;
         if (tls_offset >= 0) {
-            if (!Backed(static_cast<uint64_t>(tls_offset), 24)) return fail("XBE TLS record exceeds file");
+            if (!backed(static_cast<uint64_t>(tls_offset), 24)) return fail("XBE TLS record exceeds file");
             const auto offset = static_cast<std::size_t>(tls_offset);
-            tls = {Word(offset), Word(offset + 4), Word(offset + 8), Word(offset + 12),
-                   Word(offset + 16), Word(offset + 20)};
+            tls = {word(offset), word(offset + 4), word(offset + 8), word(offset + 12),
+                   word(offset + 16), word(offset + 20)};
         }
         return true;
     }

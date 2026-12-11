@@ -23,6 +23,8 @@ SOFTWARE.
 */
 #pragma once
 
+#include "../guest_cpu_gate.h"
+
 #if defined(TEMP_RECOMP_GUEST_EXECUTION_TRACKING) && TEMP_RECOMP_GUEST_EXECUTION_TRACKING
 #include "../guest_write_quiescence.h"
 
@@ -30,7 +32,10 @@ namespace guest_execution {
 inline auto Enter() noexcept {
     return temp_recomp::GuestWriteQuiescence::Execution(temp_recomp::NativeGuestExecutionDomain());
 }
-using Park = temp_recomp::GuestWriteQuiescence::ParkWhileWaiting;
+class Park {
+    const temp_recomp::GuestCpuGate::Sleep cpu_;
+    const temp_recomp::GuestWriteQuiescence::ParkWhileWaiting writes_;
+};
 
 inline void BeforeThreadExit() noexcept {
     temp_recomp::GuestWriteQuiescence::LeaveTerminatingThread();
@@ -38,8 +43,11 @@ inline void BeforeThreadExit() noexcept {
 } // namespace guest_execution
 #else
 namespace guest_execution {
-struct Park {};
-inline Park Enter() noexcept { return {}; }
+struct Park {
+    const temp_recomp::GuestCpuGate::Sleep cpu;
+};
+struct Execution {};
+inline Execution Enter() noexcept { return {}; }
 inline void BeforeThreadExit() noexcept {}
 } // namespace guest_execution
 #endif

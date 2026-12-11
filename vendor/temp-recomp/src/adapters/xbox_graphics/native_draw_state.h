@@ -24,6 +24,7 @@ SOFTWARE.
 // Carried forward from runtime/xdk/native_draw_state.h.
 #pragma once
 #include <cstring>
+#include <optional>
 #include <type_traits>
 #include "sampler_state.h"
 #include "../../render/native_sampler_refresh.h"
@@ -32,6 +33,7 @@ SOFTWARE.
 #include "fragment_state.h"
 #include "inline_fog_state.h"
 #include "inline_specular_state.h"
+#include "inline_lighting_state.h"
 #include "lighting.h"
 #include "pixel_key_source.h"
 namespace xdk {
@@ -70,7 +72,9 @@ public:
     void CaptureOwned(gpu::State& state,uint8_t refreshed,
                       const InlineRasterState* raster=nullptr,const InlineFogState* fog=nullptr,
                       const InlineSpecularState* specular=nullptr,
-                      const InlineBumpEnvironment* bump=nullptr) {
+                      const InlineBumpEnvironment* bump=nullptr,
+                      std::optional<uint8_t> alpha_kill = {},
+                      const InlineLightingState* lighting=nullptr) {
         const auto shadow=state.rs[gpu::kRsShadowFunc];
         const uint8_t stages=sampler_refresh_.Required(refreshed,shadow);
         if(stages){
@@ -84,7 +88,7 @@ public:
         if(pipeline_changed||pipeline_publication_pending_)
             Publish(state,state.pipeline,pipeline_.Prepared());
         pipeline_publication_pending_=false;
-        CaptureOtherFields(state,fog,specular,bump);
+        CaptureOtherFields(state,fog,specular,bump,alpha_kill,lighting);
     }
 
     // Arbitrary snapshots can contain replaced native fields. Preserve the
@@ -100,15 +104,22 @@ public:
 
 private:
     void CaptureOtherFields(gpu::State& state,const InlineFogState* fog,
-                            const InlineSpecularState* specular, const InlineBumpEnvironment* bump = nullptr) {
+                            const InlineSpecularState* specular, const InlineBumpEnvironment* bump = nullptr,
+                            std::optional<uint8_t> alpha_kill = {},
+                            const InlineLightingState* lighting = nullptr) {
         Publish(state,state.pipeline_dynamic,pipeline_.Dynamic(state));
         auto fragment = ReadFragmentState(state, bump);
         if (fog) fragment = fog->Apply(fragment);
         if(specular)fragment=specular->Apply(fragment);
         Publish(state,state.fragment,fragment);
-        if(!gpu::UsesProgrammableVertexShader(state))
-            Publish(state,state.fixed_vertex,ReadFixedVertexControls(state));
-        Publish(state,state.pixel_controls,ReadPixelControls(state));
+        if(!gpu::UsesProgrammableVertexShader(state)) {
+            auto vertex=ReadFixedVertexControls(state);
+            if(lighting)vertex=lighting->Apply(vertex);
+            Publish(state,state.fixed_vertex,vertex);
+        }
+        auto pixel = ReadPixelControls(state);
+        if (alpha_kill) pixel.alpha_kill_mask = *alpha_kill;
+        Publish(state,state.pixel_controls,pixel);
     }
 };
 } // namespace xdk

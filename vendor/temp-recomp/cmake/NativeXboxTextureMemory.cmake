@@ -12,7 +12,6 @@ function(temp_recomp_link_xbox_texture_memory target)
         target_compile_options(${texture_memory} PRIVATE -O2 -g -march=x86-64-v2 -fno-strict-aliasing)
     endif()
     set_property(SOURCE "${sdk_root}/src/render/xbox_texture_bridge.cpp"
-        "${sdk_root}/vendor/xbox-xbe-recomp/runtime/gpu/texture.cpp"
         TARGET_DIRECTORY ${target} APPEND PROPERTY COMPILE_DEFINITIONS TEMP_RECOMP_LINK_XBOX_TEXTURE_MEMORY=1)
     target_link_libraries(${target} PRIVATE ${texture_memory})
 endfunction()

@@ -25,6 +25,7 @@ SOFTWARE.
 #pragma once
 #include "inline_surface_clip.h"
 #include "inline_window_clip.h"
+#include "surface_sample_scale.h"
 #include "../../render/xbox_texture_bridge.h"
 #include <array>
 #include <span>
@@ -84,6 +85,7 @@ inline void PublishInlineSurfacePair(gpu::State& state, const CapturedInlineSurf
     state.Mark(&state.rt, sizeof(state.rt));
     state.zs = pair.depth;
     state.Mark(&state.zs, sizeof(state.zs));
+    PublishSurfaceSamples(state, SurfaceSampleScale(words[2]));
     surface.Write(readback, 0x200, words[0]);
     surface.Write(readback, 0x204, words[1]);
     window.ActivateIfKnown();

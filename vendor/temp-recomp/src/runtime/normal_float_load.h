@@ -8,6 +8,9 @@ namespace temp_recomp {
 // exact and cannot raise SSE invalid/denormal exceptions or depend on RC/DAZ/FTZ.
 // Rejected inputs leave output untouched;the caller retains its existing complete
 // handling of zeros,subnormals,infinities and NaN sign/payload/quieting.
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((always_inline))
+#endif
 inline bool TryNativeNormalFloatLoad(uint32_t raw, double& output) noexcept {
 #if defined(__SSE2__) && (defined(__clang__) || defined(__GNUC__))
     __asm__ volatile("" : "+r"(raw));

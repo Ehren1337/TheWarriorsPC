@@ -1,7 +1,7 @@
 #pragma once
 
 // Evolved from this project's bundled runtime/gpu/queued_gpu_work_markers.h.
-// The original binding code keeps the license of vendor/xbox-xbe-recomp/LICENSE.
+// The original binding code keeps the license of vendor/licenses/XboxXBERecomp/LICENSE.
 // Copyright (c) 2026 TGP482
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy

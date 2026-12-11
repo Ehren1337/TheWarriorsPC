@@ -1,7 +1,10 @@
 #pragma once
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace temp_recomp {
 
@@ -124,6 +127,111 @@ uint32_t PublishAudioCapabilities(const AudioResourceBudget& budget, bool ready,
     write(8u, free.buffer_pages);
     write(12u, uint32_t(used.allocated_bytes));
     return 0;
+}
+
+// The guest pages a buffer's hardware voice reads: a page-aligned start and a
+// page count. No pages is no run.
+struct AudioPageRun {
+    uint32_t base = 0;
+    uint32_t pages = 0;
+    friend bool operator==(const AudioPageRun&, const AudioPageRun&) = default;
+};
+
+class AudioPageRuns;
+
+// One buffer's reference to a mapped run. The run's pages return to the budget
+// with its last reference. The runs must outlive their references.
+class AudioPageRef {
+public:
+    AudioPageRef() noexcept = default;
+    AudioPageRef(const AudioPageRef&) = delete;
+    AudioPageRef& operator=(const AudioPageRef&) = delete;
+    AudioPageRef(AudioPageRef&& other) noexcept
+        : runs_(std::exchange(other.runs_, nullptr)), run_(std::exchange(other.run_, {})) {}
+    AudioPageRef& operator=(AudioPageRef&& other) noexcept {
+        if (this != &other) {
+            reset();
+            runs_ = std::exchange(other.runs_, nullptr);
+            run_ = std::exchange(other.run_, {});
+        }
+        return *this;
+    }
+    ~AudioPageRef() { reset(); }
+    AudioPageRun run() const noexcept { return run_; }
+    inline void reset() noexcept;
+private:
+    friend class AudioPageRuns;
+    AudioPageRuns* runs_ = nullptr;
+    AudioPageRun run_{};
+};
+
+// The original library's buffer page table maps a run once: a buffer whose
+// page-aligned start and page count match a mapped run takes a reference to it
+// instead of new pages (one wave bank under many voices). Callers serialize
+// access with the budget's lock; the budget must outlive the runs.
+class AudioPageRuns {
+public:
+    explicit AudioPageRuns(AudioResourceBudget& budget) noexcept : budget_(budget) {}
+    AudioPageRuns(const AudioPageRuns&) = delete;
+    AudioPageRuns& operator=(const AudioPageRuns&) = delete;
+    ~AudioPageRuns() { assert(entries_.empty()); }
+
+    // Whether the budget has the pages for `ref` to hold `next` in place of its run.
+    bool can_replace(const AudioPageRef& ref, AudioPageRun next) const noexcept {
+        if (!next.pages || find(next) != entries_.size()) return true;
+        const size_t held = ref.runs_ == this ? find(ref.run_) : entries_.size();
+        const uint64_t freed = held != entries_.size() && entries_[held].refs == 1 ? entries_[held].run.pages : 0;
+        return next.pages <= budget_.available().buffer_pages + freed;
+    }
+    // Moves `ref` to `next`. False leaves it unchanged. Throws only when the
+    // table cannot grow.
+    bool replace(AudioPageRef& ref, AudioPageRun next) {
+        if (ref.runs_ == this && ref.run_ == next) return true;
+        if (!can_replace(ref, next)) return false;
+        entries_.reserve(entries_.size() + 1);
+        ref.reset();
+        if (!next.pages) return true;
+        size_t at = find(next);
+        if (at == entries_.size()) {
+            AudioResourceLease lease;
+            if (!lease.try_replace(budget_, {0, 0, next.pages, 0}))
+                throw std::logic_error("Native sound page run lost its pages");
+            entries_.push_back({next, 0, std::move(lease)});
+        }
+        ++entries_[at].refs;
+        ref.runs_ = this;
+        ref.run_ = next;
+        return true;
+    }
+    size_t size() const noexcept { return entries_.size(); }
+
+private:
+    friend class AudioPageRef;
+    struct Entry {
+        AudioPageRun run;
+        uint32_t refs;
+        AudioResourceLease lease;
+    };
+    size_t find(AudioPageRun run) const noexcept {
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (entries_[i].run == run) return i;
+        return entries_.size();
+    }
+    void release(AudioPageRun run) noexcept {
+        const size_t at = find(run);
+        assert(at != entries_.size() && entries_[at].refs);
+        if (--entries_[at].refs) return;
+        if (at + 1 != entries_.size()) entries_[at] = std::move(entries_.back());
+        entries_.pop_back();
+    }
+    AudioResourceBudget& budget_;
+    std::vector<Entry> entries_;
+};
+
+inline void AudioPageRef::reset() noexcept {
+    if (runs_) runs_->release(run_);
+    runs_ = nullptr;
+    run_ = {};
 }
 
 } // namespace temp_recomp

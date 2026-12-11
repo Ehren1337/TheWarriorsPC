@@ -70,10 +70,20 @@ inline D3D12RenderTargetPlan PlanD3D12RenderTarget(uint32_t width, uint32_t heig
 }
 
 inline HRESULT CreateD3D12RenderTarget(ID3D12Device& device, const D3D12RenderTargetPlan& plan,
-                                       Microsoft::WRL::ComPtr<ID3D12Resource>& resource) noexcept {
+                                       Microsoft::WRL::ComPtr<ID3D12Resource>& resource,
+                                       bool clear_before_use = false) noexcept {
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    return device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &plan.texture, plan.initial_state,
-                                          &plan.clear, IID_PPV_ARGS(resource.ReleaseAndGetAddressOf()));
+    const auto create = [&](D3D12_HEAP_FLAGS flags) {
+        return device.CreateCommittedResource(&heap, flags, &plan.texture, plan.initial_state,
+                                              &plan.clear, IID_PPV_ARGS(resource.ReleaseAndGetAddressOf()));
+    };
+    // Drivers and older runtimes can decline the hint. Use the ordinary
+    // committed allocation if it fails; the caller still initializes all planes.
+    if (clear_before_use) {
+        const auto status = create(D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
+        if (SUCCEEDED(status)) return status;
+    }
+    return create(D3D12_HEAP_FLAG_NONE);
 }
 
 } // namespace temp_recomp

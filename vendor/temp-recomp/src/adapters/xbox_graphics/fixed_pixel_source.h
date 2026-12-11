@@ -26,6 +26,7 @@ SOFTWARE.
 #include "../../render/native_graphics_state.h"
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 namespace xdk {
 inline gpu::FixedPixelArgument DecodeFixedPixelArgument(uint32_t word){
     const auto source=word&15;
@@ -36,9 +37,11 @@ inline gpu::FixedPixelOp DecodeFixedPixelOp(uint32_t word){
     constexpr O ops[]{O::Disable,O::Disable,O::First,O::Second,O::Multiply,O::Multiply2,O::Multiply4,O::Add,O::AddSigned,O::AddSigned2,O::Subtract,O::AddSmooth,O::BlendDiffuseAlpha,O::BlendCurrentAlpha,O::BlendTextureAlpha,O::BlendFactorAlpha,O::BlendTextureAlphaPremultiplied,O::RetainCurrent,O::MultiplyAlphaAddColor,O::MultiplyColorAddAlpha,O::MultiplyInverseAlphaAddColor,O::MultiplyInverseColorAddAlpha,O::Dot3,O::MultiplyAdd,O::Lerp};
     return word<std::size(ops)?ops[word]:O::RetainCurrent;
 }
-inline gpu::FixedPixelDescription DecodeFixedPixelDescription(const gpu::State& state){
+inline gpu::FixedPixelDescription DecodeFixedPixelDescription(const gpu::State& state,
+                                                             std::optional<uint8_t> alpha_kill = {}){
     gpu::FixedPixelDescription out;out.vertex_projects=true;bool active=true;
-    for(unsigned i=0;i<4;++i){const auto& t=state.tss[i];auto& stage=out.stages[i];stage.projected=bool(t[gpu::kTssTextureTransformFlags]&256);stage.alpha_kill=t[gpu::kTssAlphaKill]==4;
+    for(unsigned i=0;i<4;++i){const auto& t=state.tss[i];auto& stage=out.stages[i];stage.projected=bool(t[gpu::kTssTextureTransformFlags]&256);
+        stage.alpha_kill=alpha_kill ? bool(*alpha_kill & (1u << i)) : t[gpu::kTssAlphaKill]==4;
         if(!active||t[gpu::kTssColorOp]<=1){active=false;continue;}
         stage.color.operation=DecodeFixedPixelOp(t[gpu::kTssColorOp]);stage.alpha.operation=DecodeFixedPixelOp(t[gpu::kTssAlphaOp]);
         stage.color.inputs={DecodeFixedPixelArgument(t[gpu::kTssColorArg1]),DecodeFixedPixelArgument(t[gpu::kTssColorArg2]),DecodeFixedPixelArgument(t[gpu::kTssColorArg0])};
@@ -46,14 +49,14 @@ inline gpu::FixedPixelDescription DecodeFixedPixelDescription(const gpu::State& 
     }
     return out;
 }
-inline std::shared_ptr<const gpu::FixedPixelProgram> CaptureRequiredFixedPixels(const gpu::State& state){
-    auto description=DecodeFixedPixelDescription(state);
+inline std::shared_ptr<const gpu::FixedPixelProgram> CaptureRequiredFixedPixels(
+    const gpu::State& state, std::optional<uint8_t> alpha_kill = {}){
+    auto description=DecodeFixedPixelDescription(state, alpha_kill);
     if(state.fixed_pixel&&state.fixed_pixel->Description()==description)return state.fixed_pixel;
     return gpu::CreateFixedPixelProgram(description);
 }
 inline std::shared_ptr<const gpu::FixedPixelProgram> CaptureNativeFixedPixels(const gpu::State& state,bool supported){
-    static const bool enabled=[] {const char* value=std::getenv("TEMP_RECOMP_NATIVE_FIXED_PIXELS");return !value||std::strcmp(value,"1")==0;}();
-    if(!supported||!enabled)return {};
+    if(!supported)return {};
     return CaptureRequiredFixedPixels(state);
 }
 } // namespace xdk

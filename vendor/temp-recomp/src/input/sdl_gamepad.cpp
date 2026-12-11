@@ -76,7 +76,8 @@ void UpdatePads() {
     uint64_t now = SDL_GetTicks();
     if (!g_sdl || now == last) return;
     last = now;
-    SDL_PumpEvents();
+    // Guest threads also poll controllers. SDL_PumpEvents requires the main thread.
+    SDL_UpdateGamepads();
     SDL_Event e;
     while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST) == 1) {
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) AddPad(e.gdevice.which);
@@ -171,6 +172,31 @@ Pad Poll(int port, PadMapper map) {
     }
     if (map) map(port, p);
     return p;
+}
+
+PadStyle Style(int port) {
+    if (g_replay.Enabled() && port == 0) {
+        // Owned test runs have no real controller; this names the one whose markings to show.
+        static const PadStyle replay = [] {
+            const char* value = std::getenv("TEMP_RECOMP_PAD_SCRIPT_STYLE");
+            const std::string name = value ? value : "";
+            return name == "xbox360" ? PadStyle::Xbox360 : name == "xbox" ? PadStyle::Xbox : name == "ps3" ? PadStyle::PS3
+                : name == "playstation" ? PadStyle::PlayStation : name == "nintendo" ? PadStyle::Nintendo : PadStyle::Unknown;
+        }();
+        return replay;
+    }
+    std::lock_guard lock(g_lock);
+    SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr;
+    switch (pad ? SDL_GetGamepadType(pad) : SDL_GAMEPAD_TYPE_UNKNOWN) {
+    case SDL_GAMEPAD_TYPE_XBOX360: return PadStyle::Xbox360;
+    case SDL_GAMEPAD_TYPE_XBOXONE: return PadStyle::Xbox;  // and Series
+    case SDL_GAMEPAD_TYPE_PS3: return PadStyle::PS3;
+    case SDL_GAMEPAD_TYPE_PS4:
+    case SDL_GAMEPAD_TYPE_PS5: return PadStyle::PlayStation;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return PadStyle::Nintendo;
+    default: return PadStyle::Unknown;
+    }
 }
 
 // the motors run until set again

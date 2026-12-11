@@ -9,7 +9,7 @@ namespace xdk {
 constexpr uint32_t kGammaRampBytes=768;
 struct GammaLayout5849 {uint32_t version,device_bytes,ramps,pending,current,swaps;};
 inline void RequireGammaLayout5849(const GammaLayout5849&l){
- if(l.version!=5849||!l.device_bytes||l.ramps!=0x1e04||l.pending!=0x2404||l.current!=0x240c||l.swaps!=0x2478)throw std::invalid_argument("Unsupported native gamma layout");
+ if(l.version!=5849||!l.device_bytes||l.pending!=l.ramps+2*kGammaRampBytes||l.current!=l.pending+8||l.swaps!=l.current+0x6c)throw std::invalid_argument("Unsupported native gamma layout");
  const std::array<std::array<uint32_t,2>,4>ranges{{{l.ramps,2*kGammaRampBytes},{l.pending,8},{l.current,4},{l.swaps,4}}};
  for(unsigned i=0;i<ranges.size();++i){const auto a=ranges[i];if((a[0]&3)||uint64_t(a[0])+a[1]>l.device_bytes)throw std::invalid_argument("Invalid native gamma field bounds");for(unsigned j=0;j<i;++j){const auto b=ranges[j];if(uint64_t(a[0])<uint64_t(b[0])+b[1]&&uint64_t(b[0])<uint64_t(a[0])+a[1])throw std::invalid_argument("Overlapping native gamma fields");}}
 }

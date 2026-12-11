@@ -54,6 +54,10 @@ inline bool FoldInflateTokens(X86Context& ctx, uint8_t* base,
         frame.End() > stack_high || ctx.eax > 27 || masks_address % alignof(uint32_t))
         return false;
 
+    const mem::BackingLease lease;
+    if (lease.MappingToken().base != base || !lease.AllowsCommittedPrivate(frame.address, frame.bytes, true))
+        return false;
+
     const uint32_t input_available = X86_MEM32(ctx.esp + 0x10);
     const uint32_t output_available = X86_MEM32(ctx.esp + 0x14);
     const uint32_t lit_mask = X86_MEM32(ctx.esp + 0x1c);
@@ -70,16 +74,16 @@ inline bool FoldInflateTokens(X86Context& ctx, uint8_t* base,
     const InflateGuestSpan stream{X86_MEM32(ctx.esp + 0x3c), 0x1c};
     const InflateGuestSpan masks{masks_address, 64};
 
-    const mem::BackingLease lease;
-    const auto accessible = [&](InflateGuestSpan range) {
+    const auto private_range = [&](InflateGuestSpan range) {
         const bool user = range.address >= mem::kUserLow && range.End() <= mem::kUserHigh;
         const bool stack = range.address >= frame.End() && range.End() <= stack_high;
-        if (user || stack) return lease.Contains(range.address, range.bytes);
+        return user || stack;
+    };
+    const auto readable = [&](InflateGuestSpan range) {
+        if (private_range(range)) return lease.AllowsCommittedPrivate(range.address, range.bytes, false);
         return bool(lease.ObservePhysicalAllocation(range.address, range.bytes));
     };
-    if (lease.MappingToken().base != base || !lease.Contains(frame.address, frame.bytes) ||
-        !accessible(state) || !accessible(input) || !accessible(masks))
-        return false;
+    if (!readable(state) || !readable(input) || !readable(masks)) return false;
 
     const uint32_t window_begin = X86_MEM32(state.address + 0x28);
     const uint32_t window_end = X86_MEM32(state.address + 0x2c);
@@ -88,11 +92,20 @@ inline bool FoldInflateTokens(X86Context& ctx, uint8_t* base,
         return false;
     const InflateGuestSpan window{window_begin, window_end - window_begin};
     const InflateGuestSpan output{output_cursor, output_available};
-    if (frame.Overlaps(window) || !accessible(window)) return false;
+    if (frame.Overlaps(window) || !readable(window)) return false;
+    // History may be read-only. Check write access only for the output span.
+    if (private_range(window)) {
+        if (!lease.AllowsCommittedPrivate(output.address, output.bytes, true)) return false;
+    } else if (!lease.AllowsPhysicalWrite(output.address, output.bytes)) {
+        return false;
+    }
 
-    if (!accessible(literal_table)) literal_table.bytes = (lit_mask + 1) * 8;
-    if (!accessible(distance_table)) distance_table.bytes = (dist_mask + 1) * 8;
-    if (!accessible(literal_table) || !accessible(distance_table)) return false;
+    const auto admit_table = [&](InflateGuestSpan& table, uint32_t mask) {
+        if (readable(table)) return true;
+        table.bytes = (mask + 1) * 8;
+        return readable(table);
+    };
+    if (!admit_table(literal_table, lit_mask) || !admit_table(distance_table, dist_mask)) return false;
 
     const auto alias = temp_recomp::PhysicalAliasSpan::Make(
         mem::kContiguousBase, mem::kWriteCombineBase, mem::kPhysicalSize, output.address, output.bytes);

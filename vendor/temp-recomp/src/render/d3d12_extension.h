@@ -70,8 +70,16 @@ struct Target {
     bool drawn = false;           // the GPU wrote it since the last readback
     bool scanout_seed_pending = false;
     std::vector<uint8_t> read;    // what Sync left in guest memory
-    Microsoft::WRL::ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to
+    Microsoft::WRL::ComPtr<ID3D12Resource> fb;  // copy read by draws that sample the target they render to, or a depth buffer's bytes
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    // its average over each console pixel, read by draws that shrink an upscaled target, made from res down_from
+    Microsoft::WRL::ComPtr<ID3D12Resource> down;
+    D3D12_RESOURCE_STATES down_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    temp_recomp::D3D12SrvSource down_srv_source;
+    ID3D12Resource* down_from = nullptr;
+    // its bytes as signed normalized values while a draw with a signed blend equation writes them
+    Microsoft::WRL::ComPtr<ID3D12Resource> signed_copy;
+    D3D12_RESOURCE_STATES signed_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
     float range = 1;         // colour held divided by it until the extension resolves the target
     uint64_t tag = ~0ull;    // the extension's
@@ -94,7 +102,7 @@ public:
     // a full screen pass: hlsl holds vs and entry, src is t0 to t2, p is b1, blend >= 0 blends by that factor
     virtual void Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh, uint32_t w, uint32_t h,
                       ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3], const float p[8], float blend) = 0;
-    virtual void Capture(Target& t, const char* tag, float mul) = 0;  // F3: saves t as NNNN_tag_data
+    virtual void Capture(Target& t, const char* tag, float mul) = 0;  // Insert: saves t as NNNN_tag_data
     virtual float Scale() const = 0;                                  // render scale
     virtual void GuestSize(uint32_t& w, uint32_t& h) const = 0;       // the title's back buffer
     virtual uint64_t Presents() const = 0;

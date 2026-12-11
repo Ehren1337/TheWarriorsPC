@@ -14,6 +14,7 @@ code_sections = [".text", "D3D", "D3DX", "XGRPH", "DSOUND", "XACTENG", "BINK", "
 
 # functions the host replaces or calls by name, 0 where the image has none
 [symbols]
+XGetDeviceEnumerationStatus                          = 0x40C125
 _CIacos                                              = 0x34F188
 _CIasin                                              = 0x34E668
 accept                                               = 0

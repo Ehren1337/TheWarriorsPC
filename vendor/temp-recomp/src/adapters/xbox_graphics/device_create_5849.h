@@ -86,7 +86,7 @@ uint32_t AllocateDeviceFramebuffer5849(FramebufferOwnership& framebuffers, Write
 // source initialization. The SDK owns allocations, publication and rollback.
 template<class Host>
 uint32_t CreateDevice5849(Host& host, DeviceStartupStorage5849 storage,
-                          std::unique_lock<std::recursive_mutex>& graphics_lock,
+                          std::unique_lock<temp_recomp::GuestRecursiveMutex>& graphics_lock,
                           uint32_t parameters, uint32_t output) {
     constexpr uint32_t invalid_call = 0x8876086c;
     constexpr uint32_t out_of_memory = 0x8007000e;

@@ -2,7 +2,7 @@
 
 // Native file access adapted from XboxXBERecomp runtime/kernel/disc.cpp
 // (MIT, Copyright (c) 2026 TGP482). The full notice is in
-// vendor/xbox-xbe-recomp/LICENSE, which accompanies this component.
+// vendor/licenses/XboxXBERecomp/LICENSE, which accompanies this component.
 #include <cstdint>
 #include <filesystem>
 

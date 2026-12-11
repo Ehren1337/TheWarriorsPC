@@ -2,6 +2,7 @@
 // From the project's modified XboxXBERecomp recompiler. See LICENSE.
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
@@ -35,6 +36,64 @@ static std::string F(const char* f, ...) {
 static void WriteIfChanged(const fs::path& p, const std::string& text) {
     temp_recomp::WriteGeneratedOutput(p, text);
 }
+
+namespace {
+
+struct ByteSumLoop {
+    ZydisRegister cursor, total, remaining, value;
+    uint32_t resume;
+};
+
+std::optional<ByteSumLoop> RecognizeByteSumLoop(const Analysis& analysis,
+                                                const std::vector<uint32_t>& body, size_t first) {
+    constexpr std::array mnemonics{ZYDIS_MNEMONIC_MOVZX, ZYDIS_MNEMONIC_ADD, ZYDIS_MNEMONIC_INC,
+                                   ZYDIS_MNEMONIC_DEC, ZYDIS_MNEMONIC_JNZ};
+    const auto* branch = analysis.InsnAt(body[first + 4]);
+    if (!branch || branch->flow != Flow::Jcc || branch->target != body[first]) return std::nullopt;
+    const auto* previous = analysis.InsnAt(body[first - 1]);
+    if (!previous || (previous->flow != Flow::Normal && previous->flow != Flow::Jcc) ||
+        uint64_t(body[first - 1]) + previous->len != body[first]) return std::nullopt;
+
+    const auto general_register = [](ZydisRegister reg) {
+        return reg >= ZYDIS_REGISTER_EAX && reg <= ZYDIS_REGISTER_EDI && reg != ZYDIS_REGISTER_ESP;
+    };
+    std::array<ZydisRegister, 4> registers{};
+    for (size_t index = 0; index < mnemonics.size(); ++index) {
+        ZydisDecodedInstruction instruction;
+        ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
+        const uint32_t at = body[first + index];
+        if (!analysis.Decode(at, instruction, operands) || instruction.mnemonic != mnemonics[index] ||
+            uint64_t(at) + instruction.length != body[first + index + 1] || instruction.address_width != 32 ||
+            (instruction.attributes & (ZYDIS_ATTRIB_HAS_SEGMENT | ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_REP |
+                                       ZYDIS_ATTRIB_HAS_REPE | ZYDIS_ATTRIB_HAS_REPNE))) return std::nullopt;
+        if (index == 4) continue;
+        if (instruction.operand_count_visible != (index < 2 ? 2 : 1) ||
+            operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER || !general_register(operands[0].reg.value))
+            return std::nullopt;
+        const auto reg = operands[0].reg.value;
+        if (index == 0) {
+            if (operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY || operands[1].size != 8 ||
+                !general_register(operands[1].mem.base) || operands[1].mem.index != ZYDIS_REGISTER_NONE ||
+                (operands[1].mem.disp.has_displacement && operands[1].mem.disp.value != 0)) return std::nullopt;
+            registers[0] = operands[1].mem.base;
+            registers[3] = reg;
+        } else if (index == 1) {
+            if (operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER || operands[1].reg.value != registers[3])
+                return std::nullopt;
+            registers[1] = reg;
+        } else if (index == 2) {
+            if (reg != registers[0]) return std::nullopt;
+        } else {
+            registers[2] = reg;
+        }
+    }
+    auto distinct = registers;
+    std::sort(distinct.begin(), distinct.end());
+    if (std::adjacent_find(distinct.begin(), distinct.end()) != distinct.end()) return std::nullopt;
+    return ByteSumLoop{registers[0], registers[1], registers[2], registers[3], body[first + 5]};
+}
+
+} // namespace
 
 std::string CodeGen::EmitFunction(uint32_t entry) {
     entry_ = entry;
@@ -127,6 +186,8 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             ++native_device_polls_;for(auto offset:{0u,6u,12u,20u})device_sites.emplace(r.begin+offset,IoSite{offset,r.begin});
         }else if(r.kind==temp_recomp::NativeIoKind::Cache){
             ++native_cache_requests_;for(auto offset:{5u,17u,29u})device_sites.emplace(r.begin+offset,IoSite{offset+100,r.begin});
+        }else if(r.kind==temp_recomp::NativeIoKind::Clock){
+            ++native_hdtv_clocks_;for(auto offset:{0u,6u,17u})device_sites.emplace(r.begin+offset,IoSite{offset+300,r.begin});
         }else{
             ++native_framebuffer_stores_;device_sites.emplace(r.begin,IoSite{200,r.begin});
         }
@@ -135,7 +196,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         gather_starts.empty()&&preparation_starts.empty()&&presentation_starts.empty()&&batch_starts.empty()&&
         jump_returns.empty()?temp_recomp::LocalX87Function(an_,entry,body):std::nullopt;
     local_x87_=bool(local_x87);
-    bool uses_audio_clock=false, uses_movie_wait=false, calls_movie_predicate=false;
+    bool uses_audio_clock=false, uses_movie_wait=false, calls_movie_predicate=false, calls_frame_predicate=false, waits_presented_frame=false;
     const auto decimal=decimal_prefixes_.find(entry);
     const bool folds_decimal=decimal!=decimal_prefixes_.end();
     const auto product = decimal_products_.find(entry);
@@ -149,7 +210,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     const auto has_site_effect = [&](uint32_t at) {
         return indexed_source_sites_.contains(at) || constant_header_sites_.contains(at) ||
             stack_uniform_direct24_calls_.contains(at) || stack_source_calls_.contains(at) ||
-            MovieOperation(at) != MovieOp::None || memory_poll_regions_->Publish(at) ||
+            MovieOperation(at) != MovieOp::None || PresentThrottleCall(at) || memory_poll_regions_->Publish(at) ||
             (polling_regions_ && (polling_regions_->Wait(at) || polling_regions_->Publish(at)));
     };
     using FieldGroup = temp_recomp::BufferedFieldGroup;
@@ -158,6 +219,9 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         gather_starts.empty() && preparation_starts.empty() && presentation_starts.empty() &&
         batch_starts.empty() && device_regions.empty() && jump_returns.empty();
     const bool native_inflate_table = inflate_table_builders_.contains(entry) && can_fold_calls &&
+        std::none_of(body.begin(), body.end(), has_site_effect);
+    const auto decoder = control_word_decoders_.find(entry);
+    const bool native_control_words = decoder != control_word_decoders_.end() && can_fold_calls &&
         std::none_of(body.begin(), body.end(), has_site_effect);
     const temp_recomp::PackedVertexBatchPlan* packed_batch = nullptr;
     for (const auto& item : packed_vertex_batches_) {
@@ -209,7 +273,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
                 if (label != targets.end() && *label < end) return false;
                 return std::none_of(first, later, [&](uint32_t at) {
                     return indexed_source_sites_.contains(at) || stack_uniform_direct24_calls_.contains(at) ||
-                        stack_source_calls_.contains(at) || MovieOperation(at) != MovieOp::None ||
+                        stack_source_calls_.contains(at) || MovieOperation(at) != MovieOp::None || PresentThrottleCall(at) ||
                         memory_poll_regions_->Publish(at) || (polling_regions_ &&
                             (polling_regions_->Wait(at) || polling_regions_->Publish(at)));
                 });
@@ -259,6 +323,29 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             crt_loop = loop;
         }
     }
+    const bool can_copy_x87 = can_fold_calls && !crt_loop && !packed_batch && !quantization_run &&
+        !folds_decimal && !folds_product && inflate == inflate_tokens_.end();
+    std::map<uint32_t, ByteSumLoop> byte_sum_loops;
+    if (can_copy_x87 && !an_.cfg.trace.contains(entry)) {
+        for (size_t first = 1; first + 5 < body.size(); ++first) {
+            const auto loop = RecognizeByteSumLoop(an_, body, first);
+            if (!loop) continue;
+            const auto has_special_behavior = [&](uint32_t at) {
+                return has_site_effect(at) || an_.cfg.hooks.contains(at) || an_.continuations.contains(at);
+            };
+            if (std::any_of(body.begin() + first, body.begin() + first + 5, has_special_behavior)) continue;
+            byte_sum_loops.emplace(body[first], *loop);
+            targets.insert(loop->resume);
+        }
+    }
+    x87_float_copies_ = {};
+    if (an_.cfg.native_x87_float_copies && can_copy_x87 && targets.empty() &&
+        field_groups.empty() && !an_.cfg.trace.contains(entry) &&
+        !an_.seh_prologue_owners.contains(entry)) {
+        auto copies = PlanX87FloatCopies(entry, body);
+        if (!copies.stores.empty() && std::none_of(body.begin(), body.end(), has_site_effect))
+            x87_float_copies_ = std::move(copies);
+    }
     body_.clear();
     if (body.empty()) Line(F("\tx86_trap(ctx, 0x%X, \"function was not decoded\");", entry));
     for (size_t i = 0; i < body.size(); i++) {
@@ -268,9 +355,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         if (folds_decimal && (va == entry + Decimal::first_digit || normalize_decimal)) {
             const auto& plan=decimal->second;
             // Emit before the initial entry, outside the loop back edge.
-            Line(normalize_decimal
-                ? "\t{ static const bool fold_decimal = kernel::NativeDecimalNormalizationEnabled()"
-                : "\t{ static const bool fold_decimal = kernel::NativeDecimalPrefixEnabled()");
+            Line("\t{ static const bool fold_decimal = true");
             for (uint32_t helper : {plan.entry,plan.shift,plan.add,plan.add_word})
                 Line(F("\t    && x86_native_identity_%s()",FuncName(helper).c_str()));
             Line(normalize_decimal
@@ -324,8 +409,38 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             Line("#endif");
             pending_.valid = false;
         }
+        if (const auto loop = byte_sum_loops.find(va); loop != byte_sum_loops.end()) {
+            const auto& sum = loop->second;
+            // The original back edge and alternate entries target the label
+            // below, so a declined optimization checks the backing only once.
+            Line(F("\tif (kernel::TryNativeByteSum(base, %s, %s, %s, %s, cf)) {",
+                   RegRead(sum.cursor).c_str(), RegRead(sum.total).c_str(),
+                   RegRead(sum.remaining).c_str(), RegRead(sum.value).c_str()));
+            Line(F("\t    of = sf = 0; zf = pf = 1; goto loc_%08X;", sum.resume));
+            Line("\t}");
+        }
+        const bool control_word_group = native_control_words &&
+            va == entry + temp_recomp::ControlWordDecoder::first_group;
+        if (control_word_group) {
+            Line("#if TEMP_RECOMP_NATIVE_CONTROL_WORD_DECODER");
+            Line("\tif (native_control_words || kernel::TraceControlWordDecoder()) control_word_run.Begin(ctx.esi, ctx.ecx);");
+            Line("#endif");
+        }
         if ((targets.count(va) && va != entry) || (va == entry && body.front() != entry)) {
             Line(F("loc_%08X:", va));
+            pending_.valid = false;
+        }
+        if (control_word_group) {
+            const auto& d = decoder->second;
+            using Decoder = temp_recomp::ControlWordDecoder;
+            Line("#if TEMP_RECOMP_NATIVE_CONTROL_WORD_DECODER");
+            Line(F("\tif (native_control_words && control_word_run.Advance(ctx, base,"
+                   " {0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu, 0x%Xu})) {",
+                   d.slot, d.buffers, d.cursor, d.allowance, d.window_units,
+                   entry + Decoder::literal_return, entry + Decoder::match_return));
+            Line("\t    ca = cb = ctx.eax; cf = of = sf = 0; zf = pf = 1;");
+            Line("\t}");
+            Line("#endif");
             pending_.valid = false;
         }
         if (const auto group = field_groups.find(va); group != field_groups.end()) {
@@ -360,6 +475,17 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         }
         Line("\t// " + F("%08X ", va) + Text(va, in, ops));
         uint32_t next_body = i + 1 < body.size() ? body[i + 1] : 0;
+        // The second instruction must have no alternate entry or separate
+        // host observation before it can consume the first instruction's bits.
+        if (can_copy_x87 && !x87_float_copies_.loads.contains(va) && in.mnemonic == ZYDIS_MNEMONIC_FLD &&
+            info->flow == Flow::Normal && next_body > va && va + in.length == next_body &&
+            i + 2 < body.size() && !targets.contains(next_body) && !an_.functions.contains(next_body) &&
+            !has_site_effect(va) && !has_site_effect(next_body) &&
+            !an_.cfg.hooks.contains(va) && !an_.cfg.hooks.contains(next_body) &&
+            EmitX87FloatCopy(in, ops, next_body, body[i + 2])) {
+            ++i;
+            continue;
+        }
         if(presentation_stores.count(va))Line("\t// Native host presentation already owns this sequence; no source packet store.");
         else if(const auto word=memory_poll_regions_->Publish(va)){
             if(polling_publish)throw std::runtime_error("Conflicting source polling publication");
@@ -372,6 +498,7 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         }
         else {
             if(jump_returns.count(va))Line(F("\tx86_jump_sp_%08X = ctx.esp;",va));
+            if(an_.coroutine_points.contains(va))Line(F("\tx86_coroutine_point(ctx, 0x%Xu);",jump_returns.at(va)));
             native_io_read_.clear();native_io_write_.clear();
             if(auto site=device_sites.find(va);site!=device_sites.end()){
                 const auto name=F("native_device_poll_%08X",site->second.owner);
@@ -385,6 +512,9 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
                 case 105:case 129:native_io_read_="d3d::NativeCacheRequestStatus(ctx.eax)";break;
                 case 117:native_io_write_="([&](uint32_t request){d3d::CompleteNativeCacheRequest(ctx.eax,request);})";break;
                 case 200:native_io_write_="d3d::PresentFramebufferOffset";break;
+                case 300:native_io_write_="([&](uint32_t word){d3d::NativeHdtvClock(ctx.ecx,word);})";break;
+                case 306:native_io_read_="d3d::NativeHdtvClockLatch(ctx.ecx)";break;
+                case 317:native_io_write_="([&](uint32_t latch){d3d::SetNativeHdtvClockLatch(ctx.ecx,latch);})";break;
                 }
             }
             const auto source_offset=an_.img.Offset(va);
@@ -396,12 +526,47 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
             const auto movie=MovieOperation(va);
             uses_movie_wait |= movie!=MovieOp::None;
             calls_movie_predicate |= movie==MovieOp::Retry;
+            calls_frame_predicate |= movie==MovieOp::FrameRetry;
+            if (PresentThrottleCall(va)) {
+                // The original delay call and counter comparison follow unchanged.
+                using Throttle = temp_recomp::PresentThrottle;
+                waits_presented_frame = true;
+                Line(F("\t{ static const bool present_wait = x86_native_identity_%s() && x86_native_identity_%s();",
+                       FuncName(present_throttle_->present).c_str(), FuncName(present_throttle_->delay).c_str()));
+                Line(F("\t  if (present_wait) kernel::WaitForPresentedFrame("
+                       "(const volatile uint32_t*)(base + (uint32_t)(ctx.esi + 0x%Xu)),"
+                       " (const volatile uint32_t*)(base + (uint32_t)(ctx.esi + 0x%Xu)), %uu); }",
+                       Throttle::displayed, Throttle::submitted, Throttle::limit));
+            }
             switch (movie) {
+            case MovieOp::FrameCompare:
+                Line("\tif (auto* pass = kernel::NativeFrameWaitScope::Observe(ctx))"
+                     " pass->Compare(ctx.ecx, ctx.eax, temp_recomp::MovieFrameWaitPass::Clock::now());");
+                break;
             case MovieOp::Refuse:
                 Line("\tif (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->Refuse();");
                 break;
             case MovieOp::AudioGuard:
                 Line("\tif (ctx.eax) if (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->Refuse();");
+                break;
+            case MovieOp::AudioStart:
+                Line("\tif (ctx.eax) if (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->AudioStart(ctx.eax);");
+                break;
+            case MovieOp::AudioClock:
+                Line("\tif (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx); pass && pass->ExpectsAudioCursor())"
+                     " pass->AudioClockStart(temp_recomp::MovieWaitPass::Clock::now());");
+                break;
+            case MovieOp::AudioRecovery:
+                Line("\tif (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->ObserveAudioRecovery(ctx.ecx, ctx.edx);");
+                break;
+            case MovieOp::AudioFill:
+                Line("\tif (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->ObserveAudioFill(ctx.edx);");
+                break;
+            case MovieOp::AudioEmptyPrevious:
+                Line("\tif (!ctx.ecx) if (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->ObserveNoAudioRefill();");
+                break;
+            case MovieOp::AudioEmptyAvailable:
+                Line("\tif (!ctx.eax) if (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx)) pass->ObserveNoAudioRefill();");
                 break;
             case MovieOp::Compare:
                 Line("\tif (auto* pass = kernel::NativeMovieWaitScope::Observe(ctx))"
@@ -562,6 +727,11 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if(an_.cfg.native_x87_arithmetic)out+="#include \"cpu/local_x87_stack.h\"\n";
     if(uses_audio_clock)out+="#include \"audio/audio.h\"\n";
     if(uses_movie_wait)out+="#include \"kernel/native_movie_wait.h\"\n";
+    if(waits_presented_frame){
+        out+="#include \"kernel/presented_frame_wait.h\"\n";
+        for(const auto original:{present_throttle_->present,present_throttle_->delay})
+            out+=F("extern \"C\" bool x86_native_identity_%s();\n",FuncName(original).c_str());
+    }
     if (folds_decimal || folds_product) out += "#include \"kernel/native_decimal.h\"\n";
     if (inflate != inflate_tokens_.end()) {
         out += "#include \"kernel/native_inflate_tokens.h\"\n";
@@ -598,6 +768,13 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         out += "#include \"kernel/native_buffered_field_read.h\"\n";
         for (const auto original : {reader.entry, reader.reader})
             out += F("extern \"C\" bool x86_native_identity_%s();\n", FuncName(original).c_str());
+    }
+    if (native_control_words) {
+        out += "#if TEMP_RECOMP_NATIVE_CONTROL_WORD_DECODER\n"
+               "#include \"kernel/native_control_word_decoder.h\"\n";
+        for (const auto original : {entry, decoder->second.reader})
+            out += F("extern \"C\" bool x86_native_identity_%s();\n", FuncName(original).c_str());
+        out += "#endif\n";
     }
     if (remainder != unit_remainders_.end()) {
         const auto& plan = remainder->second;
@@ -638,9 +815,16 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         }
         out += "};\n";
     }
-    if(calls_movie_predicate)
+    if(calls_movie_predicate) {
         for (const auto target : movie_wait_->originals)
             out+=F("extern \"C\" bool x86_native_identity_%s();\n",FuncName(target).c_str());
+        if (movie_wait_->audio_ring)
+            out+=F("extern \"C\" bool x86_native_identity_%s();\n",FuncName(movie_wait_->audio_ring->entry).c_str());
+    }
+    if(calls_frame_predicate)
+        for (const auto target : movie_frame_wait_->originals)
+            out+=F("extern \"C\" bool x86_native_identity_%s();\n",FuncName(target).c_str());
+    if(!byte_sum_loops.empty())out+="#include \"kernel/native_byte_sum.h\"\n";
     if(observes_constants)out+="#include \"core/profile.h\"\n";
     if(!device_regions.empty())out+="#include \"xdk/native_device_status.h\"\n";
     if(local_x87){
@@ -652,11 +836,16 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if (crt_inline_byte_writers_.contains(entry))
         out += "#if defined(_WIN32) && defined(__clang__)\n__attribute__((always_inline))\n#endif\n";
     out += F("X86_FUNC(__imp__%s) {\n", FuncName(entry).c_str());
+    out += F("#ifdef TEMP_RECOMP_PROFILE_GUEST_FUNCTIONS\n"
+             "\ttemp_recomp::GuestFunctionObservation guest_function_observation(0x%Xu);\n"
+             "#endif\n", entry);
     if (const auto writer = crt_buffered_writers_.find(entry); writer != crt_buffered_writers_.end()) {
-        const auto name = FuncName(writer->second.byte_writer);
         out += "#if defined(_WIN32) && defined(__clang__)\n";
-        out += F("\tstatic const bool crt_direct_byte_writer = x86_linked_function_equal(&%s, &__imp__%s);\n",
-                 name.c_str(), name.c_str());
+        for (const auto target : writer->second) {
+            const auto name = FuncName(target);
+            out += F("\tstatic const bool crt_direct_byte_writer_%08X = x86_linked_function_equal(&%s, &__imp__%s);\n",
+                     target, name.c_str(), name.c_str());
+        }
         out += "#endif\n";
     }
     if (native_inflate_table) {
@@ -667,8 +856,8 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     }
     if (crc != crc32_.end()) {
         out += "#ifdef TEMP_RECOMP_LINK_NATIVE_CRC32\n";
-        out += F("\tstatic const bool native_crc32 = kernel::NativeCrc32Enabled() && "
-                 "x86_native_identity_%s();\n", FuncName(entry).c_str());
+        out += F("\tstatic const bool native_crc32 = x86_native_identity_%s();\n",
+                 FuncName(entry).c_str());
         out += F("\tif (native_crc32 && kernel::TryNativeCrc32(ctx, base, 0x%Xu)) return;\n",
                  crc->second.table);
         out += "#endif\n";
@@ -691,9 +880,16 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
     if(local_x87)out+="\tX86LocalX87Stack x86_local_x87(ctx);\n";
     if (!field_groups.empty()) {
         const auto& reader = field_groups.begin()->second;
-        out += F("\tstatic const bool native_buffered_fields = kernel::NativeBufferedFieldGroupEnabled()\n"
-                 "\t    && x86_native_identity_%s() && x86_native_identity_%s();\n",
+        out += F("\tstatic const bool native_buffered_fields =\n"
+                 "\t    x86_native_identity_%s() && x86_native_identity_%s();\n",
                  FuncName(reader.entry).c_str(), FuncName(reader.reader).c_str());
+    }
+    if (native_control_words) {
+        out += "#if TEMP_RECOMP_NATIVE_CONTROL_WORD_DECODER\n";
+        out += F("\tstatic const bool native_control_words = kernel::ControlWordDecoderEnabled()"
+                 " && x86_native_identity_%s() && x86_native_identity_%s();\n",
+                 FuncName(entry).c_str(), FuncName(decoder->second.reader).c_str());
+        out += "\tkernel::ControlWordDecoderRun control_word_run;\n#endif\n";
     }
     for(auto[call,target]:jump_returns)out+=F("\tuint32_t x86_jump_sp_%08X = 0;\n",call);
     if (seh) out += "\tconst uint32_t x86_frame = ctx.esp;\n";
@@ -808,6 +1004,7 @@ bool CodeGen::Run() try {
     std::sort(funcs.begin(), funcs.end());
     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
     crt_case_compare_ = temp_recomp::BoundCrtCaseCompare(an_);
+    flag_returns_ = temp_recomp::FindFlagReturns(an_);
 
     // symbols the host binds to by name; one missing from this image gets a placeholder address whose
     // recompiled body traps, so the host override still links
@@ -841,11 +1038,11 @@ bool CodeGen::Run() try {
     const auto callback_bindings=temp_recomp::FindSemaphoreCallbackBindings(an_);
     callback_identity_entries_=temp_recomp::SemaphoreCallbackEntries(callback_bindings);
     const auto movie_waits=temp_recomp::FindMovieWaitCandidates(an_);
-    if (movie_waits.size()==1 && !indexed_source_sites_.contains(movie_waits.front().retry+3)) {
+    if (movie_waits.size()==1 && !indexed_source_sites_.contains(movie_waits.front().call)) {
         movie_wait_=movie_waits.front();
         const auto& wait=*movie_wait_;
         movie_sites_={
-            {wait.retry+3,MovieOp::Retry},
+            {wait.call,MovieOp::Retry},
             {wait.predicate+60,MovieOp::Refuse},
             {wait.predicate+0x71,MovieOp::Refuse},
             {wait.update_clock+0x14,MovieOp::Refuse},
@@ -859,7 +1056,34 @@ bool CodeGen::Run() try {
             {wait.release_import,MovieOp::ReleaseImport},
         };
         callback_identity_entries_.insert(wait.originals.begin(),wait.originals.end());
+        if (wait.audio_ring) {
+            using Ring = temp_recomp::MovieAudioRingCandidate;
+            const uint32_t audio = wait.audio_ring->entry;
+            movie_sites_.at(wait.audio_guard) = MovieOp::AudioStart;
+            movie_sites_.emplace(wait.audio_pump + Ring::query_in_pump, MovieOp::AudioQuery);
+            movie_sites_.emplace(audio + Ring::clock_call, MovieOp::AudioClock);
+            movie_sites_.emplace(audio + Ring::recovery_compare, MovieOp::AudioRecovery);
+            movie_sites_.emplace(audio + Ring::fill_loaded, MovieOp::AudioFill);
+            movie_sites_.emplace(audio + Ring::empty_previous, MovieOp::AudioEmptyPrevious);
+            movie_sites_.emplace(audio + Ring::empty_available, MovieOp::AudioEmptyAvailable);
+            movie_sites_.emplace(audio + Ring::resync, MovieOp::Refuse);
+            callback_identity_entries_.insert(audio);
+        }
         std::fprintf(stderr,"native movie wait: one recognized retry with original guest checks\n");
+    }
+    const auto frame_waits=temp_recomp::FindMovieFrameWaitCandidates(an_);
+    if (frame_waits.size()==1 && !indexed_source_sites_.contains(frame_waits.front().call) &&
+        !movie_sites_.contains(frame_waits.front().call) && !movie_sites_.contains(frame_waits.front().compare)) {
+        movie_frame_wait_=frame_waits.front();
+        movie_sites_.emplace(movie_frame_wait_->call,MovieOp::FrameRetry);
+        movie_sites_.emplace(movie_frame_wait_->compare,MovieOp::FrameCompare);
+        callback_identity_entries_.insert(movie_frame_wait_->originals.begin(),movie_frame_wait_->originals.end());
+        std::fprintf(stderr,"native movie frame wait: one recognized retry with the original frame check\n");
+    }
+    present_throttle_=temp_recomp::FindPresentThrottle(an_);
+    if (present_throttle_) {
+        callback_identity_entries_.insert({present_throttle_->present,present_throttle_->delay});
+        std::fprintf(stderr,"native present throttle: waits for displayed frames in the original loop\n");
     }
     decimal_prefixes_.clear();
     decimal_products_.clear();
@@ -875,6 +1099,17 @@ bool CodeGen::Run() try {
         return first!=indexed_source_sites_.end() && first->first<start+length;
     };
     buffered_field_groups_.clear();
+    control_word_decoders_.clear();
+    for (const auto entry : funcs) {
+        const auto plan = temp_recomp::RecognizeControlWordDecoder(an_, entry);
+        if (!plan || indexed_in_body(entry, temp_recomp::ControlWordDecoder::bytes) ||
+            indexed_in_body(plan->reader, temp_recomp::ControlWordDecoder::reader_bytes))
+            continue;
+        control_word_decoders_.emplace(entry, *plan);
+        callback_identity_entries_.insert({entry, plan->reader});
+    }
+    if (!control_word_decoders_.empty())
+        std::fprintf(stderr, "native control word groups: %zu recognized routines\n", control_word_decoders_.size());
     std::optional<temp_recomp::BufferedFieldReader> field_reader;
     for (const auto entry : funcs) {
         const auto reader = temp_recomp::RecognizeBufferedFieldReader(an_, entry);
@@ -1022,6 +1257,12 @@ bool CodeGen::Run() try {
     WriteIfChanged(out_/"image_native_preparation.h",temp_recomp::UniformPreparationMetadata(preparation_regions_,an_.cfg.symbols.contains("TEMP_InlineVertexConstantWriter")?an_.cfg.symbols.at("TEMP_InlineVertexConstantWriter"):0));
     // shared declarations
     std::string shared = "#pragma once\n#include \"cpu/x86_ops.h\"\n\n";
+    shared += "#ifdef TEMP_RECOMP_PROFILE_GUEST_FUNCTIONS\n"
+              "#include \"../profiling/guest_function_observation.h\"\n"
+              "#endif\n";
+    shared += "#ifdef TEMP_RECOMP_PROFILE_REP_MOVSB\n"
+              "#include \"../profiling/rep_movsb_observation.h\"\n"
+              "#endif\n";
     if (!indexed_source_sites_.empty()) {
         shared += "#include \"indexed_source_call_scope.h\"\n";
         std::set<uint32_t> identities;
@@ -1063,17 +1304,29 @@ bool CodeGen::Run() try {
     std::set<uint32_t>colocated_polling_words,colocated_memory_poll_words;
     // Keep original partition weights and emit each whole owner exactly once.
     // partition by instruction count so the files compile in similar time
+    std::set<uint32_t> recognized_byte_writers;
+    for (const auto& writer : temp_recomp::FindCrtBufferedWriters(an_))
+        recognized_byte_writers.insert(writer.byte_writer);
+    std::map<uint32_t, std::set<uint32_t>> buffered_callers;
     size_t total = 0;
     std::vector<size_t> weight(funcs.size());
     for (size_t i = 0; i < funcs.size(); i++) {
-        weight[i] = an_.Body(funcs[i]).size() + 8;
+        const auto entry = funcs[i];
+        const auto body = an_.Body(entry);
+        weight[i] = body.size() + 8;
         total += weight[i];
+        if (recognized_byte_writers.empty() || colocated_owners.contains(entry)) continue;
+        for (const auto address : body) {
+            const auto* instruction = an_.InsnAt(address);
+            if (instruction && instruction->flow == Flow::Call && instruction->target < entry &&
+                recognized_byte_writers.contains(instruction->target))
+                buffered_callers[entry].insert(instruction->target);
+        }
     }
     uint32_t parts = std::max<uint32_t>(1, an_.cfg.partitions);
     size_t per = total / parts + 1;
-    const auto crt_writers = temp_recomp::FindCrtBufferedWriters(an_);
     size_t fi = 0;
-    size_t crt_inline_calls = 0;
+    size_t crt_inline_pairs = 0;
     for (uint32_t p = 0; p < parts; p++) {
         std::string text = "#include \"x86_recomp_shared.h\"\n\n";
         polling_partition_words_.clear();memory_poll_partition_words_.clear();
@@ -1087,15 +1340,17 @@ bool CodeGen::Run() try {
         // Keep the partition cuts and colocated owner policy unchanged.
         crt_buffered_writers_.clear();
         crt_inline_byte_writers_.clear();
-        for (const auto writer : crt_writers) {
-            const auto in_partition = [&](uint32_t entry) {
-                return !colocated_owners.contains(entry) &&
-                    std::binary_search(funcs.begin() + fi, funcs.begin() + end, entry);
-            };
-            if (in_partition(writer.entry) && in_partition(writer.byte_writer)) {
-                crt_buffered_writers_.emplace(writer.entry, writer);
-                crt_inline_byte_writers_.insert(writer.byte_writer);
-                ++crt_inline_calls;
+        if (fi < end) {
+            for (auto caller = buffered_callers.lower_bound(funcs[fi]);
+                 caller != buffered_callers.end() && caller->first <= funcs[end - 1]; ++caller) {
+                for (const auto writer : caller->second) {
+                    if (colocated_owners.contains(writer) ||
+                        !std::binary_search(funcs.begin() + fi, funcs.begin() + end, writer))
+                        continue;
+                    crt_buffered_writers_[caller->first].insert(writer);
+                    crt_inline_byte_writers_.insert(writer);
+                    ++crt_inline_pairs;
+                }
             }
         }
         while (fi < end) {
@@ -1134,8 +1389,8 @@ bool CodeGen::Run() try {
     }
     crt_buffered_writers_.clear();
     crt_inline_byte_writers_.clear();
-    if (crt_inline_calls)
-        std::fprintf(stderr, "native buffered CRT output: %zu colocated byte calls\n", crt_inline_calls);
+    if (crt_inline_pairs)
+        std::fprintf(stderr, "native buffered CRT output: %zu colocated caller/writer pairs\n", crt_inline_pairs);
 
     include_crt_case_compare(colocated);
     if(!colocated_polling_words.empty()){
@@ -1167,6 +1422,7 @@ bool CodeGen::Run() try {
     std::fprintf(stderr,"native presentation setup: %zu automatically recognized tails; no packet fallback\n",presentation_setup_count_);
     std::fprintf(stderr,"native device I/O: %zu verified inline polls,%zu cache requests;real GPU completion\n",native_device_polls_,native_cache_requests_);
     std::fprintf(stderr,"native framebuffer: %zu automatically recognized display-start stores\n",native_framebuffer_stores_);
+    if(native_hdtv_clocks_)std::fprintf(stderr,"native display clock: %zu inline HDTV clock writes\n",native_hdtv_clocks_);
     std::string map = "#include \"x86_recomp_shared.h\"\n\n";
     uint32_t lo = 0xFFFFFFFF, hi = 0;
     for (auto& s : an_.img.sections) {
@@ -1182,13 +1438,39 @@ bool CodeGen::Run() try {
              an_.img.base + an_.img.image_size);
     map += F("const uint32_t X86EntryPoint = 0x%Xu;\nconst uint32_t X86KernelThunk = 0x%Xu;\n\n", an_.img.entry,
              an_.img.kernel_thunk);
+    map += "#if TEMP_RECOMP_SPLIT_FUNCTION_MAP\n#include \"generated_function_map.h\"\n\n";
+    map += "namespace {\nconstexpr uint32_t GuestAddresses[] = {\n";
+    size_t mapped_count = 0;
+    for (uint32_t f : funcs) {
+        if (f < lo || f >= hi) continue;
+        map += F("\t0x%Xu,\n", f);
+        ++mapped_count;
+    }
+    map += "\t0,\n};\nconstexpr X86Func* HostFunctions[] = {\n";
+    for (uint32_t f : funcs)
+        if (f >= lo && f < hi) map += F("\t%s,\n", FuncName(f).c_str());
+    map += "\tnullptr,\n};\nusing GeneratedMap = temp_recomp::GeneratedFunctionMap<X86Func*>;\n";
+    map += "constexpr GeneratedMap::ResumeStack ResumeStacks[] = {\n";
+    size_t resume_count = 0;
+    for (uint32_t f : funcs) {
+        if (f < lo || f >= hi) continue;
+        const auto stack = an_.continuation_stacks.find(f);
+        if (stack == an_.continuation_stacks.end() || !stack->second) continue;
+        map += F("\t{0x%Xu, %d},\n", f, stack->second);
+        ++resume_count;
+    }
+    map += "\t{0, 0},\n};\n}\n\n";
+    map += F("extern constinit const GeneratedMap X86GeneratedFunctionMap{\n"
+             "\tstd::span(GuestAddresses).first(%zu), std::span(HostFunctions).first(%zu),\n"
+             "\tstd::span(ResumeStacks).first(%zu)\n};\n#else\n",
+             mapped_count, mapped_count, resume_count);
     map += "const X86FuncMapping X86FuncMappings[] = {\n";
     for (uint32_t f : funcs) {
         auto stack=an_.continuation_stacks.find(f);
         if(stack==an_.continuation_stacks.end())map+=F("\t{0x%Xu, %s},\n",f,FuncName(f).c_str());
         else map+=F("\t{0x%Xu, %s, %d},\n",f,FuncName(f).c_str(),stack->second);
     }
-    map += "\t{0, nullptr},\n};\n";
+    map += "\t{0, nullptr},\n};\n#endif\n";
     map += "\nconst uint32_t X86Continuations[] = {\n";
     for (uint32_t c : an_.continuations) map += F("\t0x%Xu,\n", c);
     map += "\t0,\n};\n";
@@ -1207,7 +1489,9 @@ bool CodeGen::Run() try {
     }
     observation_sites<<"],\"count\":"<<emitted_constant_stores_.size()<<"}\n";
     WriteIfChanged(out_/"image_constant_header_trace.json",observation_sites.str());
-    std::string stats = F("functions %zu\ninstructions %zu\n", funcs.size(), insn_count_);
+    std::string stats = F("functions %zu\ninstructions %zu\nsource_partitions %u\n",
+                          funcs.size(), insn_count_, parts);
+    stats += "split_function_mapping 1\n";
     for (auto& [k, v] : unimpl_) stats += F("unimplemented %s %zu\n", k.c_str(), v);
     for (const auto& [owner, plan] : packed_vertex_batches_)
         stats += F("packed_vertex_batch %08X %08X %08X %08X %08X %08X\n",

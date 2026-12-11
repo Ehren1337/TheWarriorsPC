@@ -27,6 +27,9 @@ OwnedNativeReturnContext&OwnedReturnContext(){
     if(!g_owned_native_returns)g_owned_native_returns=std::make_unique<OwnedNativeReturnContext>();
     g_owned_native_returns->Check();return *g_owned_native_returns;
 }
+bool OwnedNativeReturnHasRetainedSpans() {
+    return g_owned_native_returns && g_owned_native_returns->routing.RetainedSpans();
+}
 bool OwnedNativeReturnPending(){
     return g_owned_native_returns&&g_owned_native_returns->routing.Pending();
 }

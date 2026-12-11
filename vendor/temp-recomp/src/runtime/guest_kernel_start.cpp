@@ -1,5 +1,5 @@
 // Adapted from XboxXBERecomp runtime/kernel/boot.cpp (MIT, Copyright (c) 2026 TGP482).
-// See vendor/xbox-xbe-recomp/LICENSE for the accompanying notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for the accompanying notice.
 #include "guest_kernel_start.h"
 
 #include "core/log.h"
@@ -17,7 +17,11 @@ namespace kernel {
 
 uint8_t* g_base = nullptr;
 
-bool StartGuestKernel(std::vector<uint8_t>&& image_bytes, GuestKernelStart setup) {
+bool StartGuestKernel(temp_recomp::XbeImageBytes image_bytes, GuestKernelStart setup) {
+    if (sizeof(kImageDevice) + setup.image_name.size() >= kImageFileNameBytes) {
+        LOGE("boot: the disc path %s is too long", setup.image_name.c_str());
+        return false;
+    }
     struct Startup {
         const GuestKernelStart& setup;
         KernelClockImports clocks;
@@ -25,6 +29,7 @@ bool StartGuestKernel(std::vector<uint8_t>&& image_bytes, GuestKernelStart setup
     } startup{setup, {}};
     static constexpr temp_recomp::XbeBootHost host{
         [](void*) {
+            StopKernelClock();
             if (!mem::Init()) return false;
             g_base = mem::Base();
             return true;
@@ -44,7 +49,7 @@ bool StartGuestKernel(std::vector<uint8_t>&& image_bytes, GuestKernelStart setup
             if (setup.image_loaded) setup.image_loaded();
         },
         [](void* context) {
-            InitializeKernelData();
+            InitializeKernelData(static_cast<Startup*>(context)->setup.image_name);
             InitializeKernelPublicKey(static_cast<Startup*>(context)->retail_image);
             dispatch::Init();
         },
@@ -60,7 +65,7 @@ bool StartGuestKernel(std::vector<uint8_t>&& image_bytes, GuestKernelStart setup
             LOGI("boot: kernel imports resolved, %u missing", missing);
             const auto& startup = *static_cast<Startup*>(context);
             const auto& setup = startup.setup;
-            MountDefaults(setup.game_directory, setup.data_directory);
+            MountDefaults(setup.game_directory, setup.data_directory, setup.image_name);
             if (!setup.restore_launch_state(setup.data_directory)) return false;
             StartKernelClock(startup.clocks);
             return true;
@@ -92,6 +97,7 @@ bool StartGuestKernel(std::vector<uint8_t>&& image_bytes, GuestKernelStart setup
             LOGE("boot: %s has an unterminated or out-of-range kernel import table", setup.image_name.c_str());
             break;
         case Status::ThreadLaunchFailed:
+            StopKernelClock();
             LOGE("boot: could not start the guest entry thread (%08X)", result.code);
             break;
     }

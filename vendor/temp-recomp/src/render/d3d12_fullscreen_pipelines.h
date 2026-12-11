@@ -44,6 +44,10 @@ enum class D3D12FullscreenPass : uint32_t {
     Hdr,
     BlitUnscaled,
     BlitLinear,
+    DepthBytes,
+    DepthF24Bytes,
+    SignedFromBytes,
+    BytesFromSigned,
 };
 
 struct D3D12FullscreenBytecode {
@@ -89,6 +93,29 @@ O vs(uint id : SV_VertexID) {
     return o;
 }
 float psmain(O i) : SV_Depth { return img.SampleLevel(ps, i.uv, 0); }
+)";
+
+// The four stored bytes of a 24-bit depth buffer, lowest address in red:
+// stencil, then the depth code from its low byte up.
+inline constexpr char kDepthBytesHlsl[] = R"(
+Texture2D<float> depth : register(t0);
+Texture2D<uint2> stencil : register(t1);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 t = float2((id << 1) & 2, id & 2);
+    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 bytes(int2 at, float unit) {
+    const uint code = min(uint(unit * 16777216), 0xffffff);
+    return float4(stencil.Load(int3(at, 0)).g, code & 255, code >> 8 & 255, code >> 16) / 255;
+}
+// The two 24-bit depth normalizations differ by one float step for positive codes.
+float4 psmain(float4 p : SV_Position) : SV_Target {
+    const uint word = asuint(depth.Load(int3(p.xy, 0)));
+    return bytes(int2(p.xy), word ? asfloat(word - 1) : 0);
+}
+float4 psf24(float4 p : SV_Position) : SV_Target {
+    return bytes(int2(p.xy), depth.Load(int3(p.xy, 0)));
+}
 )";
 
 // For a full-size, untransformed output. Write opaque alpha just like the
@@ -156,6 +183,22 @@ float4 psmain(O i) : SV_Target {
 }
 )";
 
+// The console's signed blend equations read and write a colour target's bytes as two's complement: 0x7F is 1,
+// 0x81 and 0x80 are -1. Signed normalized storage holds the same bytes, so both directions are exact.
+inline constexpr char kSignedBytesHlsl[] = R"(
+Texture2D<float4> img : register(t0);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 t = float2((id << 1) & 2, id & 2);
+    return float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 psunpack(float4 p : SV_Position) : SV_Target {
+    return round(img.Load(int3(p.xy, 0)) * 255) / 255;
+}
+float4 pspack(float4 p : SV_Position) : SV_Target {
+    return round(saturate(img.Load(int3(p.xy, 0))) * 255) / 255;
+}
+)";
+
 } // namespace fullscreen_detail
 
 // Calls are serialized by the renderer. Keep this owner alive through GPU drain.
@@ -190,8 +233,12 @@ public:
         const bool src_f24 = pass == Pass::DepthF24ToUnorm;
         const bool mixed = src_f24 || pass == Pass::DepthUnormToF24;
         const bool depth = mixed || pass == Pass::DepthCopy;
+        const bool depth_bytes = pass == Pass::DepthBytes || pass == Pass::DepthF24Bytes;
+        const bool signed_bytes = pass == Pass::SignedFromBytes || pass == Pass::BytesFromSigned;
         if (!bytecode.vertex.pShaderBytecode || !bytecode.pixel.pShaderBytecode) {
             std::string source = depth ? fullscreen_detail::kDepthHlsl :
+                depth_bytes ? fullscreen_detail::kDepthBytesHlsl :
+                signed_bytes ? fullscreen_detail::kSignedBytesHlsl :
                 pass == Pass::Hdr ? fullscreen_detail::kHdrHlsl :
                 pass == Pass::BlitUnscaled ? fullscreen_detail::kUnscaledHlsl :
                 pass == Pass::BlitLinear ? fullscreen_detail::kLinearPresentHlsl : fullscreen_detail::kBlitHlsl;
@@ -206,7 +253,9 @@ float psmixed(O i) : SV_Depth {
 )";
                 source += src_f24 ? "    return asfloat(word + 1);\n}\n" : "    return asfloat(word - 1);\n}\n";
             }
-            bytecode.pixel = compile(source, mixed ? "psmixed" : "psmain", "ps_5_0");
+            bytecode.pixel = compile(source, mixed ? "psmixed" : pass == Pass::DepthF24Bytes ? "psf24" :
+                                     pass == Pass::SignedFromBytes ? "psunpack" : pass == Pass::BytesFromSigned ? "pspack" : "psmain",
+                                     "ps_5_0");
         }
         if (!bytecode.vertex.pShaderBytecode || !bytecode.pixel.pShaderBytecode) return nullptr;
 

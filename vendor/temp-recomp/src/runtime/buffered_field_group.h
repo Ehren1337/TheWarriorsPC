@@ -41,9 +41,9 @@ struct Recipe {
     uint32_t reader, inner_return, narrow_return, wide_return;
 };
 
-template<class Guard>
+template<class ReadCheck, class AccessCheck>
 inline bool TryRead(X86Context& ctx, uint8_t* base, kernel::GuestStackRange stack,
-                    const Recipe& recipe, const Guard& readable) {
+                    const Recipe& recipe, const ReadCheck& can_read, const AccessCheck& permitted) {
     static_assert(std::endian::native == std::endian::little);
     constexpr uint32_t scratch = 36, frame_bytes = 0xd4;
     constexpr uint32_t values_bytes = 6 * sizeof(uint16_t);
@@ -53,17 +53,19 @@ inline bool TryRead(X86Context& ctx, uint8_t* base, kernel::GuestStackRange stac
         return false;
     const Range frame{sp - scratch, scratch + frame_bytes};
     const Range owner{ctx.ebp, 16};
-    const auto admissible = [&](Range range) { return range.linear() && !frame.overlaps(range) && readable(range); };
-    if (!frame.linear() || !admissible(owner)) return false;
+    const auto readable = [&](Range range) {
+        return range.linear() && !frame.overlaps(range) && can_read(range);
+    };
+    if (!frame.linear() || !permitted(Range{sp + 0xd0, 4}, false) || !readable(owner)) return false;
 
     const bool narrow_slot = Load<int32_t>(base, sp + 0xd0) <= 10;
     const Range vtable{Load<uint32_t>(base, owner.address), 12};
-    if (!admissible(vtable) ||
+    if (!readable(vtable) ||
         Load<uint32_t>(base, vtable.address + (narrow_slot ? 8 : 4)) != recipe.reader)
         return false;
 
     const Range stream{Load<uint32_t>(base, owner.address + 12), 24};
-    if (owner.overlaps(stream) || vtable.overlaps(stream) || !admissible(stream))
+    if (owner.overlaps(stream) || vtable.overlaps(stream) || !readable(stream))
         return false;
     const uint32_t buffer = Load<uint32_t>(base, stream.address + 8);
     const uint32_t cursor = Load<uint32_t>(base, stream.address + 16);
@@ -72,7 +74,11 @@ inline bool TryRead(X86Context& ctx, uint8_t* base, kernel::GuestStackRange stac
         uint64_t(buffer) + cursor + values_bytes > (uint64_t(1) << 32))
         return false;
     const Range bytes{buffer + cursor, values_bytes};
-    if (stream.overlaps(bytes) || !admissible(bytes)) return false;
+    if (stream.overlaps(bytes) || !readable(bytes)) return false;
+    // Prove the stores before changing any words. The version and other
+    // stream fields only need read access, even across a page boundary.
+    if (!permitted(Range{sp - scratch, scratch}, true) || !permitted(Range{sp + 0x14, 0x50}, true) ||
+        !permitted(Range{stream.address + 16, 4}, true)) return false;
 
     std::array<uint16_t, 6> values;
     std::memcpy(values.data(), base + bytes.address, sizeof(values));

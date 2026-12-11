@@ -50,7 +50,7 @@ public:
         if(!pending_)return;
         if(known_!=3||bank.size()<=0x204/4)throw std::invalid_argument("Incomplete surface clip state");
         const auto x=bank[0x200/4],y=bank[0x204/4];
-        const gpu::SurfaceClip value{x&0xffff,y&0xffff,x>>16,y>>16,true};
+        const gpu::SurfaceClip value{x&0xffff,y&0xffff,x>>16,y>>16,true,s.surface_clip.samples};
         if(s.surface_clip!=value){s.surface_clip=value;s.Mark(&s.surface_clip,sizeof(s.surface_clip));}
         pending_=false;
     }

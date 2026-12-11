@@ -22,7 +22,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 // Carried forward from the project's bundled runtime/gpu/native_capture_values.h.
-// Optional F3 diagnostics only. Exact native scalar values and uploaded constants;
+// Optional frame capture (Insert) diagnostics only. Exact native scalar values and uploaded constants;
 // no source program codec changes, host pointers, or rendering-policy changes.
 #pragma once
 #include "native_frame_archive.h"

@@ -26,11 +26,13 @@ SOFTWARE.
 #include "x86_guest_context.h"
 #include <cstddef>
 #include <initializer_list>
+#include <vector>
 
 namespace dispatch {
 
 void Init();
 X86Func* Find(uint32_t guest);
+std::vector<X86Func*> HostFunctions();  // of every mapped guest function
 uint32_t HostThunk(X86Func* fn);
 uint32_t KernelThunkAddress(uint32_t ordinal);
 

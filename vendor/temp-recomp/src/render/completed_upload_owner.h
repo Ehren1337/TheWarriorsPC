@@ -21,6 +21,10 @@ bool MoveCompletedUploadOwner(Frame& destination,Frame& source,uint64_t complete
     if(destination.upload&&(!destination.map||!destination.capacity||
        destination.upload.Get()==source.upload.Get()))return false;
     if constexpr(requires{destination.upload_pages;})if(destination.upload_pages.Used()||(destination.upload&&source.capacity<destination.capacity))return false;
+    // A borrowed subrange stays attached to its original frame until
+    // the renderer releases the lender bound at completed reset.
+    if constexpr (requires { source.upload_pages.HasBorrowedPage(); })
+        if (source.upload_pages.HasBorrowedPage()) return false;
     const auto source_capacity=UploadOwnerCapacity(source),destination_capacity=UploadOwnerCapacity(destination);
     const auto source_size=std::max(source_capacity,source.grow_to);
     const auto destination_size=std::max(destination_capacity,destination.grow_to);
@@ -53,6 +57,8 @@ bool ReuseCompletedUploadOwner(Frame& destination,Frame(&frames)[Count],uint64_t
         if(&frame==&destination||!frame.upload||!frame.map||!frame.capacity||
            frame.used>frame.capacity||frame.fence>completed)continue;
         if constexpr(requires{destination.upload_pages;})if(destination.upload&&frame.capacity<destination.capacity)continue;
+        if constexpr (requires { frame.upload_pages.HasBorrowedPage(); })
+            if (frame.upload_pages.HasBorrowedPage()) continue;
         const auto capacity=UploadOwnerCapacity(frame),best_capacity=UploadOwnerCapacity(*best);
         const auto desired=std::max(capacity,frame.grow_to);
         const auto previous=std::max(best_capacity,best->grow_to);

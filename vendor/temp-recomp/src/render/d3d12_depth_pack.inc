@@ -99,7 +99,7 @@ temp_recomp::GuestDepthReadback D3D12Backend::ReadGuestLinearDepth(const Surface
     Transition(packed.Get(), packed_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     List()->CopyBufferRegion(readback.Get(), 0, packed.Get(), 0, plan.bytes);
     Transition(target->res.Get(), target->state, previous);
-    draw_bindings_.Reset(reuse_draw_bindings_ && !ext_);
+    draw_bindings_.Reset(!ext_);
     Flush();
 
     const auto bytes = static_cast<SIZE_T>(plan.bytes);

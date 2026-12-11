@@ -1,7 +1,7 @@
 #pragma once
 
 // Display geometry adapted from the bundled runtime's app/settings.cpp.
-// See vendor/xbox-xbe-recomp/LICENSE for its existing MIT notice.
+// See vendor/licenses/XboxXBERecomp/LICENSE for its existing MIT notice.
 #include <algorithm>
 #include <atomic>
 #include <bit>

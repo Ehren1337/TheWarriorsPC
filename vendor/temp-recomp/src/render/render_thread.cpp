@@ -51,11 +51,15 @@ SOFTWARE.
 #include <vector>
 
 #include "../runtime/core/diag.h"
-#if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
+// Parked waits (Park) block as the library's own waits for the GPU and the display do: with one guest processor
+// (guest_cpu.h) other guest threads run meanwhile. Tracking builds also park guest writes there.
 #include "../runtime/core/guest_execution_scope.h"
-#endif
 #include "../runtime/core/log.h"
 #include "../profiling/native_trace.h"
+#include "../profiling/host_heap_observation.h"
+#ifdef TEMP_RECOMP_PROFILE_GUEST_FUNCTIONS
+#include "../profiling/guest_function_observation.h"
+#endif
 #include "native_graphics_backend.h"
 #include "gpu_completion_wait_hint.h"
 #include "vertex_assembly.h"
@@ -92,10 +96,28 @@ SOFTWARE.
 #endif
 #include "native_render_queue.h"
 #include "../runtime/shutdown_state.h"
+#include "../runtime/display_phase.h"
 
 namespace gpu {
 
 namespace {
+
+inline void ObserveTitlePresentation() {
+#ifdef TEMP_RECOMP_PROFILE_GUEST_FUNCTIONS
+    temp_recomp::BeginGuestFunctionObservation();
+#endif
+#ifdef TEMP_RECOMP_TRACY
+    ZoneNamedN(presentation, "Native title presentation boundary", true);
+    if (!presentation.IsActive()) return;
+    FILETIME creation, exit, kernel, user;
+    if (GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernel, &user)) {
+        const auto ticks = [](FILETIME value) {
+            return (uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+        };
+        ZoneValueV(presentation, ticks(kernel) + ticks(user));
+    }
+#endif
+}
 
 // commands handed over at once, so the render thread keeps close behind and a wait is short
 constexpr uint32_t kBatchCommands = 64;
@@ -119,8 +141,13 @@ struct Cmd {
     uint32_t a = 0, b = 0, c = 0, d = 0;
     float f = 0;
     uint32_t data = 0, size = 0;  // Payload location and size, or host-copy owner and flags.
-    int32_t vs = -1, ps = -1;     // index in Batch::vs / ps: the shader changed
-    uint32_t s1 = 0, s2 = 0;    // Surface offsets used by copy, present and transfer commands.
+    // State and Geometry use shader indices (-1 means no change). Copy,
+    // present and transfers use the same words as unsigned surface offsets.
+    uint32_t s1 = UINT32_MAX, s2 = UINT32_MAX;
+    int32_t VertexShaderIndex() const noexcept { return std::bit_cast<int32_t>(s1); }
+    int32_t PixelShaderIndex() const noexcept { return std::bit_cast<int32_t>(s2); }
+    void SetVertexShaderIndex(int32_t index) noexcept { s1 = std::bit_cast<uint32_t>(index); }
+    void SetPixelShaderIndex(int32_t index) noexcept { s2 = std::bit_cast<uint32_t>(index); }
 #if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
     uint32_t capture_ticket=0,capture_kind=0,capture_end=UINT32_MAX;bool capture_start=false;
 #endif
@@ -151,8 +178,9 @@ struct TargetTransfer {
     std::unique_ptr<std::promise<temp_recomp::GuestDepthReadback>> packed_depth;
 };
 
-struct DeviceStatusRequest { std::promise<bool> result; };
-struct DeviceProgressRequest { std::promise<gpu::DeviceProgress> result; };
+// Both replies are read after Wait observes completion of their owning batch.
+struct DeviceStatusRequest { std::optional<bool> result; };
+struct DeviceProgressRequest { std::optional<gpu::DeviceProgress> result; };
 struct DeviceFenceRequest { gpu::DeviceFence marker;std::promise<uint64_t> result; };
 struct GpuWorkRequest {
     gpu::GpuWorkMarker marker;
@@ -220,11 +248,20 @@ struct Batch {
     std::vector<std::shared_ptr<VisibilityRequest>> visibility;
     std::vector<temp_recomp::CompletionMarker> completions;
     mutable std::vector<temp_recomp::QueuedSurfaceCopyOwner> surface_copy_owners;
+
+    size_t StorageCapacity() const noexcept {
+        const auto arrays = [](const auto&... vectors) {
+            return (size_t{0} + ... + (vectors.capacity() * sizeof(vectors[0])));
+        };
+        return sizeof(Batch) + bytes.capacity() + arrays(cmds, vs, ps, fixed, geometries, transfers,
+            geometry_readbacks, statuses, progress, device_fences, work_markers, visibility,
+            completions, surface_copy_owners);
+    }
 };
 using BatchChain = temp_recomp::RenderBatchChain<Batch, &Batch::queue_next>;
 
-// the plain data in State, around its shader pointers and the resource headers (sent as copies); of the transforms only
-// view, projection, texture and world are drawn with. Stop at the last API field, excluding alignment padding before dirty.
+// the plain data in State, around its shader pointers and the resource headers (sent as copies); the transforms are
+// all drawn with (world 1-3 by vertex blending). Stop at the last API field, excluding alignment padding before dirty.
 struct Range {
     size_t off, len;
 };
@@ -233,36 +270,46 @@ std::vector<Range> StateRanges() {
     static const State s;
     if (At(s, &s.dirty) + sizeof(s.dirty) != sizeof(State))
         LOGE("render thread: State::dirty is not State's last member, the state after it is never sent");
+    const size_t scissor_start = At(s, &s.scissor_count);
+    // The clip ends in alignment bytes, which don't describe raster coverage.
+    const size_t clip_end = At(s, &s.surface_clip.samples) + sizeof(s.surface_clip.samples);
     return {
         {At(s, &s.pixel_texture), At(s, &s.rs) - At(s, &s.pixel_texture)},
         {At(s, &s.rs), sizeof(s.rs) + sizeof(s.tss)},
         {At(s, &s.pipeline), At(s, &s.textures) - At(s, &s.pipeline)},
         {At(s, &s.index_buffer), At(s, &s.vs) - At(s, &s.index_buffer)},
         {At(s, &s.vsc), At(s, &s.rt) - At(s, &s.vsc)},
-        {At(s, &s.scissor_count), At(s, &s.transforms) - At(s, &s.scissor_count)},
+        {scissor_start, clip_end - scissor_start},
         {At(s, &s.transforms.view), 2 * sizeof(Matrix4)},
         {At(s, &s.transforms.texture), sizeof(s.transforms.texture)},
-        {At(s, &s.transforms.world[0]), sizeof(Matrix4)},
+        {At(s, &s.transforms.world), sizeof(s.transforms.world)},
         {At(s, &s.material), At(s, &s.pixel_controls) + sizeof(s.pixel_controls) - At(s, &s.material)},
     };
 }
 
-bool SourceStateRange(const Range& range) {
-    constexpr size_t first=offsetof(State,rs),end=offsetof(State,tss)+sizeof(State::tss);
-    return range.off>=first && range.off+range.len<=end;
-}
+// SendState traverses these in address order. Classify source-only fields
+// once because a dirty block can contain both native and source fields.
+struct StatePiece {
+    uint16_t off;
+    uint8_t len;
+    bool source_table;
+};
+static_assert(offsetof(State, dirty) <= UINT16_MAX && State::kBlock <= UINT8_MAX);
 
-// Those ranges in the pieces SendState compares and sends, in order of offset: each inside one 64 byte block of
-// State::dirty, so the pieces of a block are a run
-std::vector<Range> StatePieces() {
-    std::vector<Range> pieces;
-    for (const Range& r : StateRanges())
-        for (size_t off = r.off, end = r.off + r.len; off < end;) {
-            size_t to = std::min(end, (off / State::kBlock + 1) * State::kBlock);
-            pieces.push_back({off, to - off});
+std::vector<StatePiece> StatePieces() {
+    constexpr size_t source_begin = offsetof(State, rs);
+    constexpr size_t source_end = offsetof(State, tss) + sizeof(State::tss);
+    std::vector<StatePiece> pieces;
+    for (const Range& range : StateRanges()) {
+        const size_t end = range.off + range.len;
+        for (size_t off = range.off; off < end;) {
+            const size_t to = std::min(end, (off / State::kBlock + 1) * State::kBlock);
+            pieces.push_back({uint16_t(off), uint8_t(to - off), off >= source_begin && to <= source_end});
             off = to;
         }
-    std::sort(pieces.begin(), pieces.end(), [](const Range& a, const Range& b) { return a.off < b.off; });
+    }
+    std::sort(pieces.begin(), pieces.end(),
+              [](const StatePiece& a, const StatePiece& b) { return a.off < b.off; });
     return pieces;
 }
 
@@ -299,19 +346,47 @@ struct PerfTimer {
 constexpr uint32_t kUnmarkedLogs = 32;  // XBE_STATE_VERIFY: state pieces named at most
 
 class Threaded final : public Backend, public temp_recomp::ProducerGeometryQueue {
+    using GeometryDependencies = temp_recomp::QueuedGeometryRetirement::Dependencies;
+
+    struct GeometryAdmission {
+        GeometryAdmission(const temp_recomp::GeometryRecord& geometry, GeometryDependencies& dependencies)
+            : geometry(geometry), dependencies(dependencies) {}
+
+        ~GeometryAdmission() {
+            while (inserted_count) dependencies.erase(inserted[--inserted_count]);
+        }
+
+        void Commit(uint64_t batch) noexcept {
+            for (unsigned n = 0; n < reused_count; ++n) reused[n]->second.last_batch = batch;
+            for (unsigned n = 0; n < inserted_count; ++n) inserted[n]->second.last_batch = batch;
+            inserted_count = 0;
+        }
+
+        const temp_recomp::GeometryRecord& geometry;
+        GeometryDependencies& dependencies;
+        std::array<GeometryDependencies::iterator, 9> inserted, reused;
+        unsigned inserted_count = 0, reused_count = 0;
+        size_t private_bytes = 0, bytes = 0;
+    };
+
 public:
     explicit Threaded(std::unique_ptr<Backend> inner, std::unique_ptr<PaletteSource> palettes = {}, std::unique_ptr<ImageSource> images = {}, std::unique_ptr<SurfaceSource> surfaces = {},std::unique_ptr<VertexStreamSource> streams = {},
                       temp_recomp::RenderQueueGuestMemory guest_memory = {})
         : inner_(std::move(inner)), guest_memory_(guest_memory),
         stream_source_(std::move(streams)),
-        surface_source_(std::move(surfaces)), native_surface_targets_(UseNativeSurfaceTargets(std::getenv("TEMP_RECOMP_NATIVE_SURFACE_TARGETS"))),
-        image_source_(std::move(images)), native_images_(UseNativeImages(std::getenv("TEMP_RECOMP_NATIVE_IMAGES"))),
-        palette_source_(std::move(palettes)), native_palettes_(UseNativePaletteBindings(std::getenv("TEMP_RECOMP_NATIVE_PALETTES"))),
+        surface_source_(std::move(surfaces)),
+        image_source_(std::move(images)),
+        palette_source_(std::move(palettes)),
         capture_state_(inner_->RecordedStateMode(true)), pieces_(StatePieces()) {
         for (uint32_t i = 0; i < pieces_.size(); i++) {
-            auto& [from, end] = block_pieces_[pieces_[i].off / State::kBlock];
+            const auto& piece = pieces_[i];
+            const size_t block = piece.off / State::kBlock;
+            auto& [from, end] = block_pieces_[block];
             if (from == end) from = uint16_t(i);
             end = uint16_t(i + 1);
+            const uint64_t bit = uint64_t{1} << (block % 64);
+            published_blocks_[block / 64] |= bit;
+            if (!piece.source_table) native_blocks_[block / 64] |= bit;
         }
         reported_.resize(pieces_.size());
         if (verify_)
@@ -616,86 +691,16 @@ public:
         if(!SupportsRecordedGeometry())throw std::logic_error("Inner backend lacks recorded native geometry");
         if(!geometry||!count)throw std::invalid_argument("Missing recorded native geometry or shader count");
         ValidateNativeVertexBinding(s);
-        if (geometry_pending_bytes_ && done_.load() >= geometry_pending_batch_)
-            ReclaimCompletedGeometry();
-        // Admission validates each shared allocation once. Reuse its insertion
-        // position after the byte check. A reclaim can erase hints, so each
-        // retry computes them again before the draw becomes visible.
-        std::array<GeometryDependencies::iterator,9>inserted{};unsigned inserted_count=0;
-        std::array<GeometryDependencies::iterator,9> reused;
-        unsigned reused_count = 0;
-        std::array<const temp_recomp::GeometryRecord::SharedPayload*,9>new_payloads;unsigned new_payload_count=0;
-        temp_recomp::GeometryRecord::SharedPayload producer;
-        if (geometry_shared_payloads_) {
-            const auto& resource = geometry->Resource();
-            if (resource) {
-                auto shared = resource->SharedProducerSlice();
-                if (shared.owner && shared.bytes) {
-                    if (shared.bytes != resource->ProducerBytes())
-                        throw std::invalid_argument("Inconsistent producer geometry slice price");
-                    producer = {std::move(shared.owner), shared.bytes};
-                    for (const auto& payload : geometry->SharedPayloads())
-                        if (!producer.owner.owner_before(payload.owner) &&
-                            !payload.owner.owner_before(producer.owner))
-                            throw std::invalid_argument("Producer geometry already priced as a dependency");
-                }
-            }
-        }
-        const size_t private_bytes = geometry_shared_payloads_ ? geometry->QueuePrivateBytes() - producer.bytes
-                                                               : geometry->Bytes();
-        auto charge=[&]{
-            new_payload_count=0;
-            reused_count = 0;
-            if(!geometry_shared_payloads_)return private_bytes;
-            size_t bytes=private_bytes;
-            const auto add_payload = [&](const temp_recomp::GeometryRecord::SharedPayload& payload){
-                const auto found=geometry_dependencies_.lower_bound(payload.owner);
-                if(found!=geometry_dependencies_.end()&&!geometry_dependencies_.key_comp()(payload.owner,found->first)){
-                    if(found->second.bytes!=payload.bytes)throw std::invalid_argument("Shared geometry allocation footprint changed");
-                    reused[reused_count++] = found;
-                }else{
-                    if(bytes>SIZE_MAX-payload.bytes)throw std::length_error("Shared geometry admission overflow");
-                    bytes+=payload.bytes;new_payloads[new_payload_count]=&payload;inserted[new_payload_count++]=found;
-                }
-            };
-            for(const auto&payload:geometry->SharedPayloads())add_payload(payload);
-            if(producer.owner)add_payload(producer);
-            return bytes;
-        };
-        size_t bytes=charge();
-        const auto exceeds_budget = [&] {
-            return geometry_pending_bytes_ && bytes > geometry_budget_ - std::min(geometry_pending_bytes_, geometry_budget_);
-        };
-        if (exceeds_budget() && ReclaimCompletedGeometry()) bytes = charge();
-        if (exceeds_budget()) {
-            const bool profile=diag::Perf();const auto started=profile?Clock::now():Clock::time_point{};
-            Wait(geometry_pending_batch_,WaitFor::Fence,"recorded geometry budget");
-            ReclaimCompletedGeometry();
-            bytes=charge();
-            if(profile){g_perf_geometry_wait_ns[0]+=Ns(started);++g_perf_geometry_wait_calls[0];}
-        }
-        // Weak keys retain identity without prolonging a pixel allocation's life.
-        // Roll back newly inserted identities if state capture/enqueue rejects.
-        struct Rollback{GeometryDependencies&map;decltype(inserted)&rows;unsigned&count;bool keep=false;
-            ~Rollback(){if(!keep)while(count)map.erase(rows[--count]);}}rollback{geometry_dependencies_,inserted,inserted_count};
-        for(unsigned n=0;n<new_payload_count;++n){
-            const auto&payload=*new_payloads[n];
-            inserted[n]=geometry_dependencies_.emplace_hint(inserted[n],std::weak_ptr<const void>(payload.owner),
-                temp_recomp::QueuedGeometryRetirement::Dependency{payload.bytes,0});
-            ++inserted_count;
-        }
+        GeometryAdmission admission(*geometry, geometry_dependencies_);
         StateAppend state_append;
         std::optional<uint32_t> write_to_clear;
         std::array<uint32_t, 18> new_use_slots;
         unsigned new_use_count = 0;
         uint64_t batch;
         try {
-            // State capture may reenter the producer or rotate the active batch.
-            // Reserve the draw in the resulting batch without publishing geometry.
-            const auto batch_id = cur_->id;
-            const auto first = cur_->cmds.size();
-            SendState(s, true, true, snapshot, &state_append);
-            bool combine = combine_geometry_state_ && cur_->id == batch_id && cur_->cmds.size() == first + 1;
+            SendState(s, true, true, snapshot, &state_append, &admission);
+            bool combine = state_append.batch == cur_ &&
+                cur_->cmds.size() == state_append.commands + 1;
 #if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
             combine = combine && !producer_trace_ && !consumer_trace_;
 #endif
@@ -713,8 +718,8 @@ public:
                 command.data = update.data;
                 command.b = update.size;
                 command.d = update.a;
-                command.vs = update.vs;
-                command.ps = update.ps;
+                command.s1 = update.s1;
+                command.s2 = update.s2;
             }
 
             std::array<uint64_t*, 18> uses;
@@ -740,16 +745,14 @@ public:
                 } else {
                     cur_->cmds.push_back(command);
                 }
-                for (unsigned n = 0; n < reused_count; ++n) reused[n]->second.last_batch = batch;
-                for (unsigned n = 0; n < inserted_count; ++n) inserted[n]->second.last_batch = batch;
+                admission.Commit(batch);
                 for (unsigned n = 0; n < use_count; ++n) *uses[n] = batch;
-                cur_->geometry_private_bytes += private_bytes;
-                geometry_pending_bytes_ += bytes;
+                cur_->geometry_private_bytes += admission.private_bytes;
+                geometry_pending_bytes_ += admission.bytes;
                 geometry_pending_batch_ = batch;
-                rollback.keep = true;
             };
 
-            const bool submit = cur_->LogicalCommands() + 1 >= kBatchCommands || bytes > geometry_budget_;
+            const bool submit = cur_->LogicalCommands() + 1 >= kBatchCommands || admission.bytes > geometry_budget_;
             const auto target = WrittenAddress(s.rt);
             if (target) {
                 if (submit && !written_.Pending(*target)) write_to_clear = target;
@@ -768,7 +771,7 @@ public:
                 DropResourceUseSlot(new_use_slots[n]);
             throw;
         }
-        if(bytes>geometry_budget_){
+        if(admission.bytes>geometry_budget_){
             const bool profile=diag::Perf();const auto started=profile?Clock::now():Clock::time_point{};
             Wait(batch,WaitFor::Fence,"large recorded geometry");
             ReclaimCompletedGeometry();
@@ -852,8 +855,7 @@ public:
             RecordHostCopy(source,destination,regions,true);Use(SurfaceResource(src));Use(SurfaceResource(dst));Written(dst);perf.Add(g_perf_capture_ns);return;
         }
         Cmd c{Op::Copy};
-        const bool selected=native_surface_copies_;
-        if(selected&&SupportsHostCopies()&&SupportsSourceCopies(source,destination)&&count<=UINT32_MAX/16&&
+        if(SupportsHostCopies()&&SupportsSourceCopies(source,destination)&&count<=UINT32_MAX/16&&
            !(src_rects%alignof(CopyRect))&&!(dst_points%alignof(CopyPoint))&&!(count&&dst_points&&!src_rects)){
             CopyRegions regions;
             if(count&&src_rects)regions.rects={reinterpret_cast<const CopyRect*>(guest_memory_.addresses.Map(src_rects)),count};
@@ -879,10 +881,20 @@ public:
         RecordHostCopy(CaptureSurface(src),CaptureSurface(dst),regions);
         Use(SurfaceResource(src));Use(SurfaceResource(dst));Written(dst);
     }
-    void Present(const Surface& front) override {
+    void Present(const Surface& front) override { QueuePresent(front, false); }
+    void PresentProgress(const Surface& front) override { QueuePresent(front, true); }
+    void QueuePresent(const Surface& front, bool progress) {
+        ObserveTitlePresentation();
         PerfTimer perf;
         ValidateSurface(front);
         Cmd c{Op::Present};
+        c.a = progress;
+        if (!progress) {  // the flip the console shows this swap at, in b (low) and c (high)
+            using Phase = temp_recomp::DisplayPhase;
+            const auto flip = uint64_t(temp_recomp::TitleDisplayPhase().FlipAfter(Phase::Clock::now()).time_since_epoch().count());
+            c.b = uint32_t(flip);
+            c.c = uint32_t(flip >> 32);
+        }
         c.s1 = RecordQueuedSurface(CaptureSurface(front));
 #if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
         if(producer_close_pending_){if(!producer_trace_->Active()||producer_trace_->FinalBoundary()){c.capture_end=producer_trace_->Records();producer_close_pending_=false;}else producer_trace_->Present();}
@@ -978,7 +990,34 @@ public:
         if (auto* pending = std::exchange(completion_presentation_, nullptr))
             pending->result.Publish(completion_present_changed_, std::move(failure));
     }
-    void WaitCompletionBoundary(const temp_recomp::CompletionMarker&marker,bool source){
+    void PresentOnWorker(const Surface& front, const Batch& active, bool progress = false) {
+        if (progress) inner_->PresentProgress(front);
+        else inner_->Present(front);
+        if (!heap_observation_frames_[0]) return;
+        const auto frame = ++observed_worker_presents_;
+        if (frame != heap_observation_frames_[0] && frame != heap_observation_frames_[1]) return;
+
+        size_t queued = 0, free = 0, queued_bytes = 0, free_bytes = 0;
+        {
+            std::lock_guard lock(m_);
+            for (auto* batch = queue_.Front(); batch; batch = batch->queue_next) {
+                ++queued;
+                queued_bytes += batch->StorageCapacity();
+            }
+            for (auto* batch = free_.Front(); batch; batch = batch->queue_next) {
+                ++free;
+                free_bytes += batch->StorageCapacity();
+            }
+        }
+        LOGR("SDK render queue memory present %llu active %zu queued %zu queued_bytes %zu free %zu free_bytes %zu",
+             static_cast<unsigned long long>(frame), active.StorageCapacity(), queued, queued_bytes, free, free_bytes);
+        LOGR("SDK queued state present %llu encoded_bytes %llu merged_headers %llu",
+             static_cast<unsigned long long>(frame),
+             static_cast<unsigned long long>(queued_state_bytes_.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(merged_state_headers_.load(std::memory_order_relaxed)));
+    }
+    void WaitCompletionBoundary(const temp_recomp::CompletionMarker&marker,bool source,const Batch& active){
+        TEMP_XBE_ZONE("Native renderer callback acknowledgement");
         if((!source&&!ReentrantCompletionPresentations()) || !marker.sink->SupportsAcknowledgementService()){
             if(marker.sink->WaitAcknowledged(marker.ticket))return;
             if(marker.sink->Closed()&&temp_recomp::ShutdownRequested())throw temp_recomp::ShutdownCancellation{};
@@ -1002,7 +1041,7 @@ public:
                         throw std::runtime_error("Callback canceled before its presentation executed");
                     }
                     if(request->has_gamma)inner_->SetSourceGamma(request->gamma.data());
-                    inner_->Present(request->front);
+                    PresentOnWorker(request->front, active);
                 }catch(...){
                     if (request) {
                         std::lock_guard lock(completion_present_mutex_);
@@ -1025,6 +1064,7 @@ public:
     }
 
     void QueueSourcePresentationBoundary(temp_recomp::CompletionMarker marker)override {
+        ObserveTitlePresentation();
         marker.Validate();
         if(!SupportsSourcePresentation()||!marker.sink->SupportsAcknowledgementService())
             throw std::logic_error("Native source presentation acknowledgement service unavailable");
@@ -1094,20 +1134,20 @@ public:
         if(!SupportsDeviceBusy())throw std::logic_error("Inner native device status unavailable");
         {std::lock_guard lock(m_);if(failure_)std::rethrow_exception(failure_);}
         if(last_device_idle_&&cur_->cmds.empty()&&cur_->id==last_device_status_+1)return false;
-        auto request=std::make_shared<DeviceStatusRequest>();auto result=request->result.get_future();
+        auto request=std::make_shared<DeviceStatusRequest>();
         Cmd command{Op::DeviceStatus};command.a=uint32_t(cur_->statuses.size());
         cur_->statuses.push_back(request);cur_->cmds.push_back(command);
         last_device_status_=Submit();Wait(last_device_status_,WaitFor::Fence,"native device status CPU ordering");
-        const bool busy=result.get();last_device_idle_=!busy;return busy;
+        const bool busy=request->result.value();last_device_idle_=!busy;return busy;
     }
     gpu::DeviceProgress ReadDeviceProgress() override {
         if(!SupportsDeviceBusy())throw std::logic_error("Inner native device progress unavailable");
         {std::lock_guard lock(m_);if(failure_)std::rethrow_exception(failure_);}
-        auto request=std::make_shared<DeviceProgressRequest>();auto result=request->result.get_future();
+        auto request=std::make_shared<DeviceProgressRequest>();
         Cmd command{Op::DeviceProgress};command.a=uint32_t(cur_->progress.size());
         cur_->progress.push_back(request);cur_->cmds.push_back(command);
         last_device_status_=Submit();Wait(last_device_status_,WaitFor::Fence,"native device progress CPU ordering");
-        const auto value=result.get();last_device_idle_=!value.busy;return value;
+        const auto value=request->result.value();last_device_idle_=!value.busy;return value;
     }
     bool SupportsDeviceFences()const override{return inner_->SupportsDeviceFences();}
     uint64_t RequestDeviceFence(Op operation,gpu::DeviceFence marker={}) {
@@ -1304,9 +1344,7 @@ public:
         auto* waiter = dynamic_cast<temp_recomp::BoundGpuWorkWait*>(inner_.get());
         if (!waiter) return false;
 
-#if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
         const guest_execution::Park parked;
-#endif
         if (!binding.Ready()) {
             std::unique_lock lock(m_);
             binding.RequestWakeOnPublication();
@@ -1379,7 +1417,7 @@ public:
         const bool reserve=QueuedVisibilityEnds();
         if(reserve)CheckVisibilityService(); // Propagate worker failure before admission errors.
         if(reserve&&visibility_query_active_)throw std::logic_error("Nested native visibility query");
-        if(reserve&&visibility_observations_.size()>=128)throw std::length_error("Unconsumed native visibility reports exhausted");
+        if(reserve&&visibility_observations_.size()>=gpu::kVisibilityReportCapacity)throw std::length_error("Unconsumed native visibility reports exhausted");
         static const bool queued=[] {
             const char*value=std::getenv("TEMP_RECOMP_QUEUED_VISIBILITY_BEGIN");
             if(value&&!std::strcmp(value,"0"))return false;
@@ -1414,7 +1452,7 @@ public:
     gpu::VisibilityReport EndVisibilityReport()override{
         if(!QueuedVisibilityReads())return RequestVisibility(Op::VisibilityEnd).report;
         CheckVisibilityService();
-        if(visibility_observations_.size()>=128)throw std::length_error("Unconsumed native visibility reports exhausted");
+        if(visibility_observations_.size()>=gpu::kVisibilityReportCapacity)throw std::length_error("Unconsumed native visibility reports exhausted");
         auto observation=std::make_shared<VisibilityObservation>();
         if(gpu::NativeVisibilityDeliveryEnabled()){
 #if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
@@ -1528,7 +1566,6 @@ private:
         throw std::invalid_argument("TEMP_RECOMP_GEOMETRY_SHARED_PAYLOADS must be 0 or 1");
     }
     const bool geometry_shared_payloads_=SharedGeometryPayloads();
-    using GeometryDependencies = temp_recomp::QueuedGeometryRetirement::Dependencies;
     GeometryDependencies geometry_dependencies_;
     temp_recomp::QueuedGeometryRetirement geometry_retirement_;
 
@@ -1544,6 +1581,121 @@ private:
         if (released > geometry_pending_bytes_) std::terminate();
         geometry_pending_bytes_ -= released;
         return released != 0;
+    }
+
+    uint64_t GeometrySpaceWaitTarget(const GeometryAdmission& admission) {
+        if (admission.bytes > geometry_budget_) return geometry_pending_batch_;
+
+        auto shortfall = geometry_pending_bytes_ - (geometry_budget_ - admission.bytes);
+        constexpr size_t kLookAheadBatches = 64;
+        std::array<size_t, kLookAheadBatches> releases{};
+        uint64_t completed;
+        size_t count;
+        {
+            std::lock_guard lock(m_);
+            completed = done_.load(std::memory_order_relaxed);
+            // Reprice with the latest retirement before predicting future releases.
+            if (completed != geometry_retirement_.ObservedBatch() || completed >= geometry_pending_batch_)
+                return completed;
+            count = size_t(std::min<uint64_t>(geometry_pending_batch_ - completed, releases.size()));
+            const auto last = completed + count;
+            releases[0] = active_geometry_private_bytes_;
+            for (const auto* batch = queue_.Front(); batch && batch->id <= last; batch = batch->queue_next)
+                releases[batch->id - completed - 1] += batch->geometry_private_bytes;
+        }
+
+        const auto last = completed + count;
+        const auto reused_end = admission.reused.begin() + admission.reused_count;
+        for (auto it = geometry_dependencies_.begin(); it != geometry_dependencies_.end(); ++it) {
+            const auto& dependency = it->second;
+            // Releasing a dependency used by this draw would add the same bytes back to its price.
+            if (dependency.last_batch > completed && dependency.last_batch <= last &&
+                std::find(admission.reused.begin(), reused_end, it) == reused_end)
+                releases[dependency.last_batch - completed - 1] += dependency.bytes;
+        }
+        for (size_t offset = 0; offset < count; ++offset) {
+            if (releases[offset] >= shortfall) return completed + offset + 1;
+            shortfall -= releases[offset];
+        }
+        return last;
+    }
+
+    void PrepareGeometryAdmission(GeometryAdmission& admission) {
+        if (geometry_pending_bytes_ && done_.load() >= geometry_pending_batch_)
+            ReclaimCompletedGeometry();
+
+        using SharedPayload = temp_recomp::GeometryRecord::SharedPayload;
+        const auto& geometry = admission.geometry;
+        SharedPayload producer;
+        if (geometry_shared_payloads_) {
+            if (const auto& resource = geometry.Resource()) {
+                auto shared = resource->SharedProducerSlice();
+                if (shared.owner && shared.bytes) {
+                    if (shared.bytes != resource->ProducerBytes())
+                        throw std::invalid_argument("Inconsistent producer geometry slice price");
+                    producer = {std::move(shared.owner), shared.bytes};
+                    for (const auto& payload : geometry.SharedPayloads())
+                        if (!producer.owner.owner_before(payload.owner) &&
+                            !payload.owner.owner_before(producer.owner))
+                            throw std::invalid_argument("Producer geometry already priced as a dependency");
+                }
+            }
+        }
+        admission.private_bytes = geometry_shared_payloads_ ? geometry.QueuePrivateBytes() - producer.bytes
+                                                          : geometry.Bytes();
+        std::array<const SharedPayload*, 9> new_payloads;
+        unsigned new_count = 0;
+        const auto price = [&] {
+            new_count = 0;
+            admission.reused_count = 0;
+            admission.bytes = admission.private_bytes;
+            if (!geometry_shared_payloads_) return;
+            const auto add = [&](const SharedPayload& payload) {
+                const auto found = geometry_dependencies_.lower_bound(payload.owner);
+                if (found != geometry_dependencies_.end() &&
+                    !geometry_dependencies_.key_comp()(payload.owner, found->first)) {
+                    if (found->second.bytes != payload.bytes)
+                        throw std::invalid_argument("Shared geometry allocation footprint changed");
+                    admission.reused[admission.reused_count++] = found;
+                } else {
+                    if (admission.bytes > SIZE_MAX - payload.bytes)
+                        throw std::length_error("Shared geometry admission overflow");
+                    admission.bytes += payload.bytes;
+                    new_payloads[new_count] = &payload;
+                    admission.inserted[new_count++] = found;
+                }
+            };
+            for (const auto& payload : geometry.SharedPayloads()) add(payload);
+            if (producer.owner) add(producer);
+        };
+        price();
+        const auto exceeds_budget = [&] {
+            return geometry_pending_bytes_ &&
+                admission.bytes > geometry_budget_ - std::min(geometry_pending_bytes_, geometry_budget_);
+        };
+        // Reclaim can erase insertion hints and previously charged owners.
+        if (exceeds_budget() && ReclaimCompletedGeometry()) price();
+        if (exceeds_budget()) {
+            const bool profile = diag::Perf();
+            const auto started = profile ? Clock::now() : Clock::time_point{};
+            while (exceeds_budget()) {
+                Wait(GeometrySpaceWaitTarget(admission), WaitFor::Fence, "recorded geometry budget");
+                if (ReclaimCompletedGeometry()) price();
+            }
+            if (profile) {
+                g_perf_geometry_wait_ns[0] += Ns(started);
+                ++g_perf_geometry_wait_calls[0];
+            }
+        }
+        // Only committed draws are visible to queue retirement. Weak keys keep
+        // owner identity without extending the lifetime of the allocation.
+        for (unsigned n = 0; n < new_count; ++n) {
+            const auto& payload = *new_payloads[n];
+            admission.inserted[n] = geometry_dependencies_.emplace_hint(admission.inserted[n],
+                std::weak_ptr<const void>(payload.owner),
+                temp_recomp::QueuedGeometryRetirement::Dependency{payload.bytes, 0});
+            ++admission.inserted_count;
+        }
     }
     uint64_t host_payload_batch_ = 0;
     uint32_t host_payload_pending_ = 0;
@@ -1692,7 +1844,7 @@ private:
     uint32_t Header(uint32_t header) {
         if (!header) return 0;
         if (!ring_) ring_ = guest_memory_.AllocateScratch(kHeaderRing, 64);
-        if (!ring_) return header;
+        if (!ring_) throw std::bad_alloc();
         // vertex buffer, index buffer and palette headers are 12 bytes: reading 20 can run off the end of the heap
         const uint32_t type = guest_memory_.addresses.Read32(header) & 0x70000;  // 0 vertex, 0x10000 index, 0x30000 palette
         uint8_t now[kHeaderBytes] = {};
@@ -1748,7 +1900,8 @@ private:
     }
 
     void SendState(const State& s, bool host0 = false, bool owned_geometry = false,
-                   const RecordedStateSnapshot* snapshot = nullptr, StateAppend* undo = nullptr) {
+                   const RecordedStateSnapshot* snapshot = nullptr, StateAppend* undo = nullptr,
+                   GeometryAdmission* admission = nullptr) {
         TEMP_XBE_ZONE("Native queued draw-state capture");
         if(snapshot&&(&snapshot->Get()!=&s||snapshot->Published()))throw std::invalid_argument("Invalid recorded state snapshot publication");
         if(state_publication_epoch_==UINT64_MAX)throw std::overflow_error("Native state publication epoch exhausted");
@@ -1786,7 +1939,7 @@ private:
         if (!owned_resources) {
             auto required_stage=[&](auto&& bound){for(unsigned i=0;i<4;++i)if((sampled>>i&1)&&bound(i))return true;return false;};
             explicit_images=required_stage([&](unsigned i){return ImageBound(s.images[i]);});
-            convert_images=native_images_ && image_source_ && required_stage([&](unsigned i){return s.textures[i]!=0;});
+            convert_images=image_source_ && required_stage([&](unsigned i){return s.textures[i]!=0;});
             image_support=(explicit_images || convert_images) && SupportsHostImages();
             if(explicit_images){
                 if(!image_support)throw std::logic_error("Inner backend lacks native images");
@@ -1795,7 +1948,7 @@ private:
             // Reject unsupported/invalid native inputs before consuming dirty marks
             // or appending any state deltas to the pending command batch.
             explicit_palettes=required_stage([&](unsigned i){return s.palette_views[i].colours!=nullptr;});
-            convert_palettes=native_palettes_ && palette_source_ && required_stage([&](unsigned i){return s.palettes[i]!=0;});
+            convert_palettes=palette_source_ && required_stage([&](unsigned i){return s.palettes[i]!=0;});
             palette_support = (explicit_palettes || convert_palettes) && SupportsHostPalettes();
             if (explicit_palettes) {
                 if (!palette_support) throw std::logic_error("Inner backend lacks native palettes");
@@ -1872,7 +2025,7 @@ private:
             }
             if (!owned_geometry) {
                 streams = s.streams;
-                const bool convert = native_streams_ && SupportsHostStreams();
+                const bool convert = SupportsHostStreams();
                 uint16_t large_offsets = 0;
                 if (convert && UsesVertexLayout(s) && s.vs) {
                     auto large = [&](const auto& inputs){
@@ -1916,7 +2069,10 @@ private:
             rt = CaptureSurface(s.rt);
             zs = CaptureSurface(s.zs);
         }
-        // Source adapters can publish another command or rotate the batch.
+        // Source capture can publish other draws or retire a completed batch.
+        // Price this draw after capture, before appending state, because making
+        // room in the geometry queue can itself submit the current batch.
+        if (admission) PrepareGeometryAdmission(*admission);
         // Collect deltas against the resulting state after every capture returns.
         const bool reentered = state_publication_epoch_ != publication_epoch;
         const bool epoch_matches = initial_epoch_matches && !reentered;
@@ -1928,18 +2084,27 @@ private:
         const uint8_t* now = reinterpret_cast<const uint8_t*>(&s);
         const uint8_t* sent = reinterpret_cast<const uint8_t*>(&sent_);
         Cmd c{Op::State};
-        // Collect the same changed pieces in order,then append their unchanged
-        // wire format once. Stack indices own no borrowed or queued resources.
-        std::array<uint16_t,State::kDirtyWords*128>changed;size_t changed_count=0,changed_bytes=0;
+        // A run can join adjacent selected bytes from the same state object.
+        // Skipped pieces and captured resource bindings keep their boundaries.
+        std::array<temp_recomp::QueuedStateRun, State::kDirtyWords * 128> changed;
+        size_t changed_count = 0, changed_bytes = 0, merged_headers = 0;
         const bool recover = state_needs_resync_;
         auto state_delta=[&](uint32_t i){
             const auto&p=pieces_[i];if(!recover&&Same(sent+p.off,now+p.off,p.len))return;
+            changed_bytes += p.len;
+            if (merge_state_runs_ && changed_count && changed[changed_count - 1].Extend(p.off, p.len)) {
+                ++merged_headers;
+                return;
+            }
             if(changed_count==changed.size())throw std::length_error("Native state delta piece bound");
-            changed[changed_count++]=uint16_t(i);changed_bytes+=8+p.len;
+            changed[changed_count++] = {p.off, p.len};
+            changed_bytes += sizeof(uint32_t) * 2;
         };
         // a word at a time, with an exchange: a mark made after its word is taken stays for the next command
         std::array<uint64_t, State::kDirtyWords> marks;
-        if(owned_geometry&&(!snapshot_delta||source_tables)){
+        const bool full_snapshot = owned_geometry && (!snapshot_delta || source_tables);
+        const bool follows_snapshot = !owned_geometry && (previous_owned || reentered);
+        if (full_snapshot) {
             // Ordinary copied/foreign/stale snapshots retain the full comparison.
             marks.fill(~uint64_t(0));
         }else for (size_t w = 0; w < marks.size(); w++)
@@ -1949,7 +2114,7 @@ private:
         if(!owned_geometry){const auto pending=RecordedStateSnapshot::PendingMarks(s);for(size_t i=0;i<marks.size();++i)marks[i]|=pending[i];}
         // A snapshot can override scalar inputs (for example base vertex).
         // Resend source state after any owned draw before trusting its marks.
-        if (!owned_geometry && (previous_owned || reentered)) marks.fill(~uint64_t(0));
+        if (follows_snapshot) marks.fill(~uint64_t(0));
 #if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
         producer_marks_=marks;
 #endif
@@ -1960,8 +2125,8 @@ private:
         const bool resync=source_tables && !source_tables_sent_;
         if (all_ || resync || recover) {
             for (uint32_t i = 0; i < pieces_.size(); i++) {
-                const Range& p = pieces_[i];
-                const bool source=SourceStateRange(p),force=source&&resync;
+                const auto& p = pieces_[i];
+                const bool source=p.source_table,force=source&&resync;
                 if(source&&!source_tables)continue;
                 size_t b = p.off / State::kBlock;
                 const bool marked=marks[b/64]>>(b%64)&1;
@@ -1969,12 +2134,18 @@ private:
                 if (verify_ && !force && !marked && !recover) Unmarked(i, now);
                 state_delta(i);
             }
+        } else if (full_snapshot || follows_snapshot) {
+            // The full comparison already covers every published piece.
+            for (uint32_t i = 0; i < pieces_.size(); ++i)
+                if (source_tables || !pieces_[i].source_table)
+                    state_delta(i);
         } else {
-            for (size_t w = 0; w < marks.size(); w++)
-                for (uint64_t bits = marks[w]; bits; bits &= bits - 1) {
-                    auto [from, end] = block_pieces_[w * 64 + size_t(std::countr_zero(bits))];
-                    for (uint32_t i = from; i < end; i++)
-                        if(source_tables || !SourceStateRange(pieces_[i]))
+            const auto& blocks = source_tables ? published_blocks_ : native_blocks_;
+            for (size_t w = 0; w < marks.size(); ++w)
+                for (uint64_t bits = marks[w] & blocks[w]; bits; bits &= bits - 1) {
+                    const auto [from, end] = block_pieces_[w * 64 + size_t(std::countr_zero(bits))];
+                    for (uint32_t i = from; i < end; ++i)
+                        if (source_tables || !pieces_[i].source_table)
                             state_delta(i);
                 }
         }
@@ -2040,11 +2211,11 @@ private:
             c.size = uint32_t(changed_bytes);
             temp_recomp::AppendQueuedState([&] {
                 if (vertex_changed) {
-                    c.vs = int32_t(batch.vs.size());
+                    c.SetVertexShaderIndex(int32_t(batch.vs.size()));
                     batch.vs.push_back(s.vs);
                 }
                 if (pixel_changed) {
-                    c.ps = int32_t(batch.ps.size());
+                    c.SetPixelShaderIndex(int32_t(batch.ps.size()));
                     batch.ps.push_back(s.ps);
                 }
                 if (fixed_changed) {
@@ -2061,8 +2232,8 @@ private:
                         payload += sizeof(header) + size;
                     };
                     for (size_t n = 0; n < changed_count; ++n) {
-                        const auto& piece = pieces_[changed[n]];
-                        write(uint32_t(piece.off), uint32_t(piece.len), now + piece.off);
+                        const auto& run = changed[n];
+                        write(run.offset, run.size, now + run.offset);
                     }
                     for (unsigned n = 0; n < resource_count; ++n) {
                         const auto& delta = resources[n];
@@ -2070,6 +2241,10 @@ private:
                     }
                 });
             }, batch.cmds, batch.vs, batch.ps, batch.fixed);
+            if (heap_observation_frames_[0]) {
+                queued_state_bytes_.fetch_add(changed_bytes, std::memory_order_relaxed);
+                merged_state_headers_.fetch_add(merged_headers, std::memory_order_relaxed);
+            }
             if (vertex_changed) sent_.vs = s.vs;
             if (pixel_changed) sent_.ps = s.ps;
             if (fixed_changed) sent_.fixed_pixel = s.fixed_pixel;
@@ -2100,7 +2275,7 @@ private:
     // XBE_STATE_VERIFY: a piece no mark covered differs from what was sent, so a writer of State did not mark it. Named
     // once per piece, the first kUnmarkedLogs, at the level every build writes.
     void Unmarked(uint32_t i, const uint8_t* now) {
-        const Range& p = pieces_[i];
+        const auto& p = pieces_[i];
         const uint8_t* sent = reinterpret_cast<const uint8_t*>(&sent_);
         if (reported_[i] || unmarked_ >= kUnmarkedLogs || Same(sent + p.off, now + p.off, p.len)) return;
         reported_[i] = 1;
@@ -2111,8 +2286,8 @@ private:
         uint32_t was, is;
         std::memcpy(&was, sent + at, 4);
         std::memcpy(&is, now + at, 4);
-        LOGR("render thread: state bytes %zu-%zu changed with no mark, the dword at byte %zu %08X -> %08X", p.off,
-             p.off + p.len - 1, at, was, is);
+        LOGR("render thread: state bytes %zu-%zu changed with no mark, the dword at byte %zu %08X -> %08X",
+             size_t(p.off), size_t(p.off) + p.len - 1, at, was, is);
     }
 
     // resources by guest header: the batch that last read them
@@ -2196,6 +2371,7 @@ private:
         if(!ValidSurfaceDescription(s.native))throw std::invalid_argument("Invalid native surface dimensions");
     }
     Surface CaptureSurface(const Surface&s,bool depth=false){
+        if(SurfaceMemoryless(s))return {};
         if(!inner_->UsesSourceStateTables()){
             Surface captured=s;
             if(s.header&&(!surface_source_||!SupportsHostSurfaceTargets()||!surface_source_->CaptureRequired(s,captured)))
@@ -2203,11 +2379,12 @@ private:
             ValidateNativeSurface(captured,SupportsHostSurfaceTargets(),depth);return captured;
         }
         Surface captured=s;captured.header=Header(s.header);
-        if(!SurfaceDescribed(s.native)&&s.header&&native_surface_targets_&&surface_source_&&SupportsHostSurfaceTargets())captured.native=surface_source_->Capture(s,captured);
+        if(!SurfaceDescribed(s.native)&&s.header&&surface_source_&&SupportsHostSurfaceTargets())captured.native=surface_source_->Capture(s,captured);
         if(SurfaceDescribed(captured.native)&&!ValidSurfaceDescription(captured.native))throw std::invalid_argument("Invalid captured surface dimensions");
         return captured;
     }
     std::optional<uint32_t> WrittenAddress(const Surface& s) const {
+        if (SurfaceMemoryless(s)) return std::nullopt;
         if (SurfaceDescribed(s.native)) return s.native.identity;
         if (s.header) return guest_memory_.addresses.ResolvePhysical(s.data);
         return std::nullopt;
@@ -2257,13 +2434,12 @@ private:
         TEMP_XBE_ZONE("Native title render wait");
         if(why){TEMP_XBE_ZONE_TEXT(why,std::strlen(why));}
         if (id >= cur_->id) id = Submit();
-        auto t = Clock::now();
+        const bool profile = diag::Perf();
+        const auto started = profile ? Clock::now() : Clock::time_point{};
         {
             std::unique_lock lock(m_);
             {
-#if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
                 const guest_execution::Park parked;
-#endif
                 done_cv_.wait(lock, [&] {
                     if (failure_ || done_.load() >= id) return true;
                     // Woken waiters still waiting for later batches publish
@@ -2274,13 +2450,22 @@ private:
             }
             if(failure_)std::rethrow_exception(failure_);
         }
-        uint64_t ns = Ns(t);
-        g_perf_wait_ns += ns;
-        g_perf_wait_kind_ns[size_t(kind)] += ns;
-        if (why) {
-            g_perf_waits++;
-            if (diag::Perf()) LOG_FIRST(32, "render thread: the title waited %.2f ms for a %s", ns / 1e6, why);
+        if (profile) {
+            const auto ns = Ns(started);
+            g_perf_wait_ns += ns;
+            g_perf_wait_kind_ns[size_t(kind)] += ns;
+            if (why) {
+                g_perf_waits++;
+                LOG_FIRST(32, "render thread: the title waited %.2f ms for a %s", ns / 1e6, why);
+            }
         }
+    }
+
+    Batch* TakeReadyBatch() noexcept {
+        // The worker holds m_. This charge belongs to the batch after done_.
+        auto* batch = queue_.PopFront();
+        active_geometry_private_bytes_ = batch ? batch->geometry_private_bytes : 0;
+        return batch;
     }
 
     void Run() {
@@ -2290,22 +2475,25 @@ private:
         if (auto set = reinterpret_cast<SetDescription>(
                 reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
             set(GetCurrentThread(), L"render");
+        Batch* b = nullptr;
         for (;;) {
-            Batch* b;
-            {
+            if (!b) {
                 std::unique_lock lock(m_);
                 {
                     TEMP_XBE_ZONE("Native renderer queue wait");
                     cv_.wait(lock, [&] { return stop_ || !queue_.Empty(); });
                 }
-                b = queue_.PopFront();
+                b = TakeReadyBatch();
                 if (!b) break;
             }
             TEMP_XBE_ZONE("Native renderer batch");
             try {
 #if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
                 // Borrowed geometry and surfaces are read on this worker.
-                const auto execution = guest_execution::Enter();
+                const auto execution = [] {
+                    TEMP_XBE_ZONE("Native renderer guest execution admission");
+                    return guest_execution::Enter();
+                }();
 #endif
                 for (const Cmd& c : b->cmds) Execute(*b, c);
             }
@@ -2339,6 +2527,7 @@ private:
                 }
                 {
                     std::lock_guard lock(m_);
+                    active_geometry_private_bytes_ = 0;
                     free_.PushFront(b);
                     while (auto* batch = pending.PopFront()) free_.PushFront(batch);
                     exited_ = true;
@@ -2381,6 +2570,9 @@ private:
                 done_.store(id);
                 wake_waiters = id >= earliest_batch_wait_;
                 if (wake_waiters) earliest_batch_wait_ = UINT64_MAX;
+                // A ready successor can leave the FIFO while completion
+                // already owns the mutex. Execution and wakes stay outside.
+                b = TakeReadyBatch();
             }
             if (wake_waiters) done_cv_.notify_all();
         }
@@ -2395,7 +2587,11 @@ private:
         try{
             using Writer=temp_recomp::archive_detail::Writer;Writer w(65536);uint32_t kind=0;
             switch(c.op){case Op::Gamma:kind=1;break;case Op::HostCopy:kind=2;break;case Op::Copy:kind=3;break;case Op::State:kind=4;break;case Op::Geometry:kind=5;break;case Op::TargetTransfer:kind=6;break;case Op::Completion:kind=7;break;default:break;}
-            w(uint32_t(c.op==Op::Completion?2:1),c.a,c.b,c.c,c.d,std::bit_cast<uint32_t>(c.f),c.size,uint32_t((c.vs>=0?1:0)|(c.ps>=0?2:0)),kind);
+            const bool shader_state = c.op == Op::State || c.op == Op::Geometry;
+            const uint32_t shader_flags = shader_state
+                ? (c.VertexShaderIndex() >= 0 ? 1u : 0u) | (c.PixelShaderIndex() >= 0 ? 2u : 0u)
+                : 0;
+            w(uint32_t(c.op==Op::Completion?2:1),c.a,c.b,c.c,c.d,std::bit_cast<uint32_t>(c.f),c.size,shader_flags,kind);
             auto bytes=[&](uint32_t offset,size_t n){if(offset>b.bytes.size()||n>b.bytes.size()-offset)throw std::runtime_error("Command observation exceeds copied bytes");return std::span<const uint8_t>(n?b.bytes.data()+offset:nullptr,n);};
             auto surface=[&](uint32_t offset){const auto v=ReadSurface(b,offset);w(v.header,v.data,v.format,v.size,v.native.identity,v.native.width,v.native.height,v.native.resource,uint32_t((SurfaceStorageBound(v.storage)?1:0)|(SurfaceMirrorBound(v.storage)?2:0)));};
             if(c.op==Op::Gamma)w.Raw(bytes(c.data,768));
@@ -2416,6 +2612,12 @@ private:
 #endif
     void ApplyState(const Batch& batch, const uint8_t* payload, uint32_t size,
                     int32_t vertex, int32_t pixel, uint32_t fixed) {
+#ifdef TEMP_RECOMP_TRACY
+        // Sample this per-draw path only during a trace.
+        static thread_local uint32_t state_samples = 0;
+        ZoneNamedN(state_application, "Native queued state application sample",
+                   TracyIsConnected && (++state_samples % 16 == 0));
+#endif
         StateChanges changes;
         if (capture_state_) changes.fill(0);
         bool changed_bank = false;
@@ -2539,8 +2741,8 @@ private:
             // developer trace as incomplete, preserving actual rendering/query.
             if(consumer_trace_&&consumer_trace_->SessionActive())consumer_trace_->Finish(2);
 #endif
-            if(c.op==Op::DeviceProgress)b.progress.at(c.a)->result.set_value(inner_->ReadDeviceProgress());
-            else b.statuses.at(c.a)->result.set_value(inner_->DeviceBusy());
+            if(c.op==Op::DeviceProgress)b.progress.at(c.a)->result=inner_->ReadDeviceProgress();
+            else b.statuses.at(c.a)->result=inner_->DeviceBusy();
             return;
         }
         const uint8_t* data = b.bytes.empty() ? nullptr : b.bytes.data() + c.data;
@@ -2553,11 +2755,11 @@ private:
         if(c.op==Op::Draw||c.op==Op::HostDraw||c.op==Op::Clear||c.op==Op::Geometry)temp_recomp::ObserveNativeStateInput(observed_command,state_);
         #endif
         switch (c.op) {
-            case Op::State: ApplyState(b, data, c.size, c.vs, c.ps, c.a); break;
+            case Op::State: ApplyState(b, data, c.size, c.VertexShaderIndex(), c.PixelShaderIndex(), c.a); break;
             case Op::Draw: inner_->Draw(state_, c.a, c.b, c.c, c.d ? data : nullptr); break;
             case Op::Geometry:
-                if (c.b || c.d || c.vs >= 0 || c.ps >= 0)
-                    ApplyState(b, data, c.b, c.vs, c.ps, c.d);
+                if (c.b || c.d || c.VertexShaderIndex() >= 0 || c.PixelShaderIndex() >= 0)
+                    ApplyState(b, data, c.b, c.VertexShaderIndex(), c.PixelShaderIndex(), c.d);
 #if TEMP_RECOMP_PRODUCER_INPUT_CAPTURE
                 temp_recomp::ObserveGeometryInput(observed_command,*b.geometries.at(c.a));
 #endif
@@ -2603,7 +2805,13 @@ private:
                 catch (...) { result.set_exception(std::current_exception()); }
                 break;
             }
-            case Op::Present: inner_->Present(ReadSurface(b,c.s1)); break;
+            case Op::Present: {
+                using Phase = temp_recomp::DisplayPhase;
+                temp_recomp::TitleDisplayPhase().NextFlip(
+                    Phase::Clock::time_point(Phase::Clock::duration(int64_t(uint64_t(c.c) << 32 | c.b))));
+                PresentOnWorker(ReadSurface(b,c.s1), b, c.a != 0);
+                break;
+            }
             case Op::Sync: inner_->Sync(c.a, c.b); break;
             case Op::SyncAliasedColor: inner_->SyncAliasedColor(c.a, c.b); break;
             case Op::RecordLate: inner_->RecordLate(c.a); break;
@@ -2619,7 +2827,7 @@ private:
                         std::lock_guard lock(completion_present_mutex_);completion_boundary_=marker;completion_boundary_source_=c.b==2;
                     }
                     if(c.b==2)inner_->QueueSourceCompletion(marker);else inner_->QueueCompletion(marker);
-                    if(c.b)WaitCompletionBoundary(marker,c.b==2);
+                    if(c.b)WaitCompletionBoundary(marker,c.b==2,b);
                 }
                 catch (...) {
                     ResetCompletionPresentation(std::current_exception());
@@ -2658,32 +2866,29 @@ private:
     size_t geometry_pending_bytes_=0;
     uint64_t geometry_pending_batch_=0;
     std::unique_ptr<Backend> inner_;
+    const std::array<uint64_t, 2> heap_observation_frames_ = temp_recomp::HostHeapObservationFrames();
+    uint64_t observed_worker_presents_ = 0;
+    const bool merge_state_runs_ = [] {
+        const char* value = std::getenv("TEMP_RECOMP_COALESCE_QUEUED_STATE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    std::atomic<uint64_t> queued_state_bytes_{0}, merged_state_headers_{0};
     const temp_recomp::RenderQueueGuestMemory guest_memory_;
     temp_recomp::ProducerPageSource* producer_page_source_ = dynamic_cast<temp_recomp::ProducerPageSource*>(inner_.get());
     std::unique_ptr<SurfaceSource> surface_source_;
-    bool native_surface_targets_=false;
-    const bool native_surface_copies_=UseNativeSurfaceCopies(std::getenv("TEMP_RECOMP_NATIVE_SURFACE_COPIES"));
     std::unique_ptr<ImageSource> image_source_;
     std::unique_ptr<VertexStreamSource> stream_source_;
-    bool native_images_=false,native_images_sent_=false;
+    bool native_images_sent_=false;
     std::unique_ptr<PaletteSource> palette_source_;
-    bool native_palettes_ = false;
     bool native_palettes_sent_ = false;
     const bool capture_state_;
-    const bool combine_geometry_state_ = [] {
-        const char* value = std::getenv("TEMP_RECOMP_COMBINE_GEOMETRY_STATE");
-        return !value || std::strcmp(value, "1") == 0;
-    }();
-    const bool native_streams_ = [] {
-        const char* v = std::getenv("TEMP_RECOMP_NATIVE_VERTEX_BINDINGS");
-        return !v || std::strcmp(v, "1") == 0;
-    }();
     // XBE_STATE_VERIFY: every state piece compared, and a change no mark covered logged; XBE_NO_STATE_DIRTY: every
     // piece compared, as before the marks
     const bool verify_ = std::getenv("XBE_STATE_VERIFY") != nullptr;
     const bool all_ = verify_ || std::getenv("XBE_NO_STATE_DIRTY") != nullptr;
-    std::vector<Range> pieces_;
+    std::vector<StatePiece> pieces_;
     std::array<std::pair<uint16_t, uint16_t>, State::kDirtyWords * 64> block_pieces_{};  // a block's pieces, [from, end)
+    std::array<uint64_t, State::kDirtyWords> published_blocks_{}, native_blocks_{};
     std::vector<uint8_t> reported_;  // XBE_STATE_VERIFY: pieces named
     uint32_t unmarked_ = 0;
     bool source_tables_sent_ = true;
@@ -2746,6 +2951,7 @@ private:
     std::thread worker_;
     std::mutex m_;
     size_t geometry_retired_private_ = 0; // Protected by m_, published with done_.
+    size_t active_geometry_private_bytes_ = 0; // Protected by m_, belongs to the next completion.
     std::condition_variable cv_, done_cv_;
     uint64_t earliest_batch_wait_ = UINT64_MAX; // Protected by m_.
     BatchChain queue_;

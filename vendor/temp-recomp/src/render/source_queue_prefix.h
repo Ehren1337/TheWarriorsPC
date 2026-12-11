@@ -1,7 +1,7 @@
 // Framing-only preflight for older queued work. Caller owns stable mapped
 // storage and serialization; accepted methods still execute in the real parser.
 #pragma once
-#include "runtime/uniform_record.h"
+#include "uniform_record.h"
 #include "xbox_method_packet.h"
 namespace temp_recomp {
 template<class Read>bool CompleteQueuedGraphicsPrefix(uint32_t p,uint32_t end,uint32_t vectors,uint32_t constant_push,uint32_t constant_method,Read read){

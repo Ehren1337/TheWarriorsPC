@@ -45,9 +45,6 @@ public:
                                                   uint32_t height, bool depth) const = 0;
     virtual uint64_t Epoch(uint32_t identity) const = 0;
 };
-inline bool UseNativeSurfaceMemory(const char* value) {
-    return !value || !std::strcmp(value, "1");
-}
 inline bool AllowNativeSurfaceMemory(bool selected, bool source_extension) {
     return selected && !source_extension;
 }

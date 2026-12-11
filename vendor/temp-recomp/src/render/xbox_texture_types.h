@@ -50,4 +50,20 @@ struct TextureDesc {
     bool linear = false;
 };
 
+// Colour formats without stored alpha (X1R5G5B5, R5G6B5, X8R8G8B8, swizzled
+// and linear). Decoding writes alpha 255 for them; a render target sampled
+// through such a format must read alpha as one as well.
+inline bool OpaqueColorFormat(uint32_t format) {
+    switch (format) {
+        case 0x03: case 0x05: case 0x07: case 0x11: case 0x1C: case 0x1E: return true;
+        default: return false;
+    }
+}
+
+// How the host stores a texture. One narrower or lower than its compressed 4x4 blocks is unpacked: a host image of
+// blocks has whole ones, and the texels past the texture's edge would show.
+inline Host HostStorage(const TextureDesc& d, const FormatInfo& f) {
+    return f.compressed && !d.linear && (d.width < 4 || d.height < 4) ? Host::BGRA8 : f.host;
+}
+
 } // namespace gpu

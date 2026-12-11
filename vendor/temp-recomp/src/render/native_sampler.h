@@ -27,7 +27,7 @@ SOFTWARE.
 #include <cstdint>
 
 namespace gpu {
-enum class SamplerAddress : uint32_t { Wrap, Mirror, Clamp, Border };
+enum class SamplerAddress : uint32_t { Wrap, Mirror, Clamp, Border, ClampWithBorder };
 enum class SamplerCompare : uint32_t {
   Never,
   Less,
@@ -45,6 +45,9 @@ enum SamplerFlags : uint32_t {
   kSamplerMipEnabled = 8,
   kSamplerClampUnitU = 16,
   kSamplerClampUnitV = 32,
+  // The console's convolution filters. The pixel shader takes the taps; the sampler itself is linear, LOD 0.
+  kSamplerQuincunx = 64,
+  kSamplerGaussian = 128,
 };
 
 // Native sampling description. No console state indexes, packed colors, or
@@ -61,4 +64,11 @@ struct SamplerState {
   SamplerCompare comparison = SamplerCompare::Always;
 };
 static_assert(sizeof(SamplerState) == 52);
+
+inline constexpr uint32_t kSamplerSpatialLinear = kSamplerMinLinear | kSamplerMagLinear;
+
+inline bool UsesSamplingBorder(const SamplerState& state, SamplerAddress address) noexcept {
+  return address == SamplerAddress::Border ||
+         (address == SamplerAddress::ClampWithBorder && (state.flags & kSamplerSpatialLinear));
+}
 } // namespace gpu

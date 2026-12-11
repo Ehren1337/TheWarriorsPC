@@ -1,5 +1,6 @@
 #pragma once
 
+#include "guest_cpu_gate.h"
 #include <array>
 #include <cstdint>
 #include <mutex>
@@ -80,7 +81,7 @@ public:
     }
 
     template<class ReadWord, class WriteWord>
-    uint32_t BeginRelease(std::unique_lock<std::recursive_mutex>& lock, const DeviceReleaseLayout5849& layout,
+    uint32_t BeginRelease(std::unique_lock<temp_recomp::GuestRecursiveMutex>& lock, const DeviceReleaseLayout5849& layout,
                           uint32_t device, uint32_t publication, ReadWord read, WriteWord write) {
         if (!lock.owns_lock() || !Published() || !layout.Valid() || read(publication) != device)
             throw std::logic_error("5849 release requires a published device generation");
@@ -100,7 +101,7 @@ public:
     }
 
     template<class ReadWord, class WriteWord, class StopRefresh, class SealCallbacks, class Dispose>
-    void FinishRetirement(std::unique_lock<std::recursive_mutex>& lock, const DeviceReleaseLayout5849& layout,
+    void FinishRetirement(std::unique_lock<temp_recomp::GuestRecursiveMutex>& lock, const DeviceReleaseLayout5849& layout,
                           uint32_t device, uint32_t publication, ReadWord read, WriteWord write,
                           StopRefresh stop_refresh, SealCallbacks seal_callbacks, Dispose dispose) {
         if (!lock.owns_lock() || !Retiring())

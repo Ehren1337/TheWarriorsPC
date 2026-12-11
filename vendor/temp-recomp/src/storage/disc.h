@@ -30,6 +30,7 @@ SOFTWARE.
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace kernel {
@@ -37,11 +38,19 @@ namespace kernel {
 class Disc {
 public:
     struct Entry {
-        std::string name;
+        std::string_view name{""};  // owned by the mounted catalog
         uint64_t offset = 0;  // bytes into the image file; a folder's is its entry table
         uint32_t size = 0;
-        bool dir = false;
-        std::vector<Entry> children;  // folders, sorted by name
+        uint32_t dir : 1 = false;
+
+        std::span<const Entry> Children() const noexcept { return {children_.get(), child_count_}; }
+
+    private:
+        friend class Disc;
+        // Directory links are 16-bit offsets. Pack the immutable child count
+        // next to the directory flag and keep each folder in one exact array.
+        uint32_t child_count_ : 31 = 0;
+        std::unique_ptr<Entry[]> children_;
     };
     Disc() = default;
     Disc(const Disc&) = delete;
@@ -60,6 +69,7 @@ public:
     bool Load(std::string_view path, std::vector<uint8_t>& out) const;
     uint64_t Time() const { return time_; }  // the volume's FILETIME, the only time the disc keeps
     const std::filesystem::path& Path() const { return path_; }
+    uint64_t ImageSize(std::error_code& error) const noexcept;
 
 private:
     uint32_t ReadAt(uint64_t at, void* out, uint32_t len) const;
@@ -72,6 +82,9 @@ private:
     std::filesystem::path path_;
     uint64_t base_ = 0;  // the game partition
     uint64_t time_ = 0;
+    // Each nonempty directory owns one name block for all its children.
+    // The independent allocations keep views stable as the owner list grows.
+    std::vector<std::unique_ptr<char[]>> directory_names_;
     Entry root_;
     bool ascii_ordered_ = false;
 };

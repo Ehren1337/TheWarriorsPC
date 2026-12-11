@@ -4,7 +4,7 @@
 #include "../guest_backing_lease.h"
 #include "../guest_memory_layout.h"
 #include "../guest_stack_access.h"
-#include "../ieee_crc32.h"
+#include "../ieee_crc32_native.h"
 
 #include <cstdlib>
 #include <windows.h>
@@ -31,11 +31,6 @@ inline bool ReadableRange(const uint8_t* data, uint32_t size) noexcept {
 }
 
 }  // namespace crc32_detail
-
-inline bool NativeCrc32Enabled() noexcept {
-    const char* value = std::getenv("TEMP_RECOMP_NATIVE_CRC32");
-    return !value || value[0] != '0' || value[1] != '\0';
-}
 
 // Generated after the CPU operations header. Refusal leaves the guest frame
 // intact for the original function, including its access order on bad spans.
@@ -66,7 +61,7 @@ inline bool TryNativeCrc32(X86Context& ctx, uint8_t* base, uint32_t table) {
 
     const auto* data = base + input;
     const uint32_t last_block_byte = (bytes & ~7u) - 1;
-    remainder = temp_recomp::IeeeCrc32Update(remainder, {data, last_block_byte});
+    remainder = temp_recomp::IeeeCrc32UpdateNative(remainder, {data, last_block_byte});
     // The final short loop leaves EDX at the last table index of the
     // eight-byte loop. Preserve it even when the caller ends in a tail.
     const uint8_t final_block_byte = data[last_block_byte];

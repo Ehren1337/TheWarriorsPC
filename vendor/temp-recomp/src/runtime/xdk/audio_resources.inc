@@ -40,7 +40,7 @@ static bool AudioHasHardware(const Voice& voice) {
 }
 static bool UpdateAudioResources(Voice& voice,bool hardware) {
     return !voice.account_resources || temp_recomp::ReserveAudioBuffer(g_audio_resources, voice.resources,
-        AudioResourceKind(voice), AudioBacking(voice), hardware);
+        g_audio_page_runs, voice.pages, AudioResourceKind(voice), AudioBacking(voice), hardware);
 }
 static void RestoreAudioResources(Voice& voice,temp_recomp::AudioResourceAmounts previous) {
     if(voice.account_resources&&!voice.resources.try_replace(g_audio_resources,previous))
@@ -51,6 +51,7 @@ static void ReleaseAudioHardware(Voice& voice) {
     auto held=voice.resources.amounts();held.voices_2d=held.voices_3d=held.buffer_pages=0;
     if(!voice.resources.try_replace(g_audio_resources,held))
         throw std::logic_error("Native sound resource release failed");
+    voice.pages.reset();
 }
 static void ReleaseDeferredAudioHardware(Voice& voice) {
     if(voice.creation_flags&0x40000u)ReleaseAudioHardware(voice);
@@ -64,6 +65,7 @@ static uint32_t SetNativeAudioBufferData(Voice& voice, uint32_t data, uint32_t b
     const auto previous = AudioBacking(voice);
     const auto change = temp_recomp::ReplaceAudioBuffer(previous, data, bytes, AudioResourceKind(voice),
         AudioHasHardware(voice), g_audio_resources, voice.account_resources ? &voice.resources : nullptr,
+        g_audio_page_runs, voice.account_resources ? &voice.pages : nullptr,
         [](uint32_t size) { return mem::AllocContiguous(size, 0, UINT32_MAX, 4); }, mem::FreeContiguous);
     using Result = temp_recomp::AudioBufferChange::Result;
     if (change.result == Result::Unchanged) return 0;

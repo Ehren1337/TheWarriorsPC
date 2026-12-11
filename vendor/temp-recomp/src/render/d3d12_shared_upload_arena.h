@@ -67,14 +67,14 @@ public:
 
     // Attach the producer to a disjoint suffix of the existing owner.
     // Only the render thread changes ordinary upload lane ownership.
-    bool ReserveProducerTail(uint32_t bytes, uint32_t page_bytes) noexcept {
+    bool ReserveProducerTail(uint32_t bytes, uint32_t page_bytes, ID3D12Fence* completion = nullptr) noexcept {
         if (!resource_ || producer_limit_ || !bytes || bytes % 256 || bytes > capacity_ / 4 ||
             loan_slot_ != NoSlot || lanes_[1].slot != NoSlot)
             return false;
         const uint64_t start = capacity_ - bytes;
         if (lanes_[0].edge > start || gpu_ > UINT64_MAX - start) return false;
         const D3D12UploadSlice storage{resource_.Get(), start, mapped_ + start, gpu_ + start};
-        if (!producer_pages_.Attach(storage, bytes, page_bytes)) return false;
+        if (!producer_pages_.Attach(storage, bytes, page_bytes, completion)) return false;
         producer_limit_ = start;
         return true;
     }
@@ -160,6 +160,25 @@ public:
         own.edge = from_right ? offset : offset + bytes;
         own.pending = true;
         output = {resource_.Get(), offset, mapped_ + offset, gpu_ + offset};
+        return true;
+    }
+
+    // Reserve part of the current lane for a scratch page. The callback may
+    // publish a page into the slot's allocator but does not mutate the arena.
+    // Failed admission leaves the same space available to ordinary uploads.
+    template<class Publish>
+    bool TryScratchPage(uint64_t bytes, const Publish& publish) {
+        constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        if (!bytes || bytes % alignment) return false;
+        struct Undo {
+            std::array<Lane, 2>& lanes;
+            const std::array<Lane, 2> previous;
+            bool published = false;
+            ~Undo() { if (!published) lanes = previous; }
+        } undo{lanes_, lanes_};
+        D3D12UploadSlice range;
+        if (!TryAllocate(bytes, alignment, range) || !range.off || !publish(range)) return false;
+        undo.published = true;
         return true;
     }
 

@@ -24,9 +24,11 @@ SOFTWARE.
 // Carried forward from runtime/xdk/inline_fog_state.h.
 #pragma once
 #include "../../render/fragment_state.h"
+#include "../../render/native_graphics_state.h"
 #include "deferred_fog_state.h"
 #include <bit>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 namespace xdk {
 // Effective producer state, independent of the CPU API's requested table. A
@@ -39,6 +41,7 @@ class InlineFogState {
     gpu::FogInput input_=gpu::FogInput::SpecularAlpha;
     gpu::FogFinal final_=gpu::FogFinal::Inherit;
     std::array<uint32_t,3>parameters_{};
+    std::optional<uint32_t>colour_;  // native ARGB, as the hardware last received it
 public:
     void Reset(){*this=InlineFogState{};}
     void ResetDevice(){
@@ -89,6 +92,17 @@ public:
             input_=gpu::FogInput(uint32_t(plan.coordinate));parameters_=plan.parameters;
             known_|=Equation|Input|First|Second|Third;
         }
+    }
+    // NV097_SET_FOG_COLOR or the API setter that stands in for it. The older
+    // library's CPU table can run ahead of the command stream: a title sets the
+    // next pass's colour before the primitives already pushed are consumed.
+    void WriteColour(uint32_t argb){colour_=argb;}
+    // Older libraries, after the CPU table refresh: the colour the hardware
+    // draws with. Unknown keeps the table's. Only the native snapshot changes.
+    void ApplyColour(gpu::State&state)const{
+        auto&colour=state.rs[gpu::kRsFogColor];
+        if(!colour_||colour==*colour_)return;
+        colour=*colour_;state.Mark(&colour,sizeof(colour));
     }
     void PublishFinal(bool fog,bool specular){
         final_=fog?(specular?gpu::FogFinal::FogDiffuseSpecular:gpu::FogFinal::FogDiffuse):

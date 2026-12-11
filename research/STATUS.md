@@ -1,15 +1,48 @@
 # The Warriors bring-up
 
+## Bundled SDK 639b0ca rebuild (2026-11-28)
+
+Build.bat rebuilt the current executable 84978fca1cc5 with the bundled temp-recomp SDK 639b0ca. See build/retail/build-receipt.json.
+
+- Boot. The matching retail disc opened and the Story menu rendered.
+- Menus. The Story menu accepted the isolated test profile.
+- Loading. The opening scene for New Blood completed.
+- Beginning gameplay. The movement tutorial rendered with the playable character and yellow objective marker.
+
+The earlier entry below describes a previous build.
+
+## Bundled SDK rebuild (2026-11-28)
+
+Build.bat rebuilt the current executable 392baac1d985 with the bundled temp-recomp SDK 0ef1e81. See build/retail/build-receipt.json.
+
+- Boot. The retail disc opened and the autosave warning rendered.
+- Menus. The Story menu accepted the isolated diagnostic profile.
+- Loading. Coney Island's first mission, New Blood, loaded.
+- Beginning gameplay. The first movement tutorial rendered with the playable character and yellow objective marker.
+
+The earlier entry below describes a previous build.
+
 Raw reports, captures, fixtures and archives referenced below are local research
 evidence and are excluded from Git. This repository tracks the summary notes;
 it does not distribute the original game or a native executable.
 
-Current milestone: native boot, menus, profile creation/loading and Story work.
-The first mission **1A Coney / New Blood** reaches its world and movement tutorial.
-Movement, manual/following camera, both initial objective markers and light
-attacks are verified. The attack tutorial accepted input and advanced to heavy
-attacks. Two owned 300-second runs exited 0 without guest faults or forced stops.
-This verifies representative beginning gameplay, not full-game compatibility.
+Current build `cd106459` uses the current shared SDK and renderer. A protected
+185-second peer check reaches title/profile menus, Story, the first mission,
+movement/following camera and manual camera. It returns to the world after
+pause/resume inputs, exits 0 without guest faults and preserves all 13 protected
+files, including normal saves/cache and the existing diagnostic profile.
+
+The clean 125..150-second world interval measures **60.01 completed renderer
+presents/sec** with the existing 60 cap. At 152 seconds, private commit is
+658,628,608 bytes and working set is 310,661,120 bytes. These are mean renderer
+throughput and process-memory observations, not a speedup, frame-pacing or
+memory-saving comparison. Current receipt: `shared-renderer-current.json`.
+
+Pause/resume screenshots hit fade transitions; the static pause menu was not
+visually qualified in this peer run. The earlier `7893690d` build accepted the
+initial markers and light attacks; that evidence is historical. Extended
+combat/campaign testing remains deferred, as requested. Representative beginning
+gameplay is sufficient for this bring-up.
 
 ## Exact input and current build
 
@@ -19,7 +52,7 @@ This verifies representative beginning gameplay, not full-game compatibility.
   Only default.xbe was extracted by the tools; the runtime reads the original ISO
   directly and the game maintains its normal utility cache.
 - Current executable `build/retail/Release/warriors_retail.exe`, SHA256
-  `7893690d8d38e527f09ccd65bb85a558a3b03c8120405b448246604da46cefc5`. The incremental build receipt guards586 maintained
+  `cd106459af7b94c6fbe4ac2ef67a172f7481faf18d34aebb261cf2b524d411e8`. The incremental build receipt guards609 maintained
   and generated input hashes before/after build; no clean-build claim.
 - Automatic scan:202/263 function entries,26/28 data;128 generated partitions.
   No manual runtime bindings or generated C++ edits.
@@ -27,6 +60,10 @@ This verifies representative beginning gameplay, not full-game compatibility.
   instance/hdd7. One current game build. Existing original inputs/saves preserved.
 
 ## Observed milestones
+
+The table and detailed performance/combat notes below retain the earlier
+`7893690d` qualification. The current shared-renderer peer result above is
+authoritative for `cd106459`.
 
 | Milestone | Evidence and limits |
 | --- | --- |
@@ -120,3 +157,28 @@ evidence and one latest archived owned failure dump; crash-archive.json records
 verified cleanup. The pre-existing00.52.14 dump was left untouched. The prior
 routing-failure dump was archived/verified and its raw duplicate removed; current
 run produced no dump.
+
+## 2026-11-30 Native movie frame wait for the intro
+
+The intro movie kept one game thread fully busy. It runs a tight retry loop
+(`mov ecx,[edi+0x4C]; push ecx; call; test eax,eax; jnz`) around the movie
+player's frame check, a later revision of the player PGR and Surf use. Each
+pass reads the rdtsc-based millisecond clock, pumps sound, may service reads
+under a zero-timeout try-lock, and returns 1 until the next frame is due.
+
+The SDK now recognizes this revision structurally (frame check, clock, lock
+wrappers and the 13-byte caller shape). The original check still runs on
+every pass. Only when that pass measured the next frame at least 2 ms away
+and returned 1 does the host sleep one 250 us quantum, never past the due time.
+
+| Intro, XDK 5849 build | Before | After |
+| --- | ---: | ---: |
+| Average logical CPUs busy, 112-127 s | 1.00-1.05 | 0.063 |
+| System CPU utilization (24 logical) | 4.2% | 0.26% |
+| Working set, average | 175.7 MiB | 175.5 MiB |
+| Tracy frames, 100-110 s | 301, 30.0 FPS | 301, 30.0 FPS |
+| Frame interval p50 / p99 / max | 33.02 / 34.53 / 34.66 ms | 33.02 / 34.65 / 34.71 ms |
+| DirectSound cursor reads | 231/s | 232/s |
+
+Screenshots at 30, 60, 90, 105, 115 and 122 s show the same intro frames as
+before. Audio was not checked by ear.

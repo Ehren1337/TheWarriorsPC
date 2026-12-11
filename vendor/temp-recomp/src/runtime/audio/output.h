@@ -29,6 +29,10 @@ SOFTWARE.
 namespace audio {
 
 constexpr uint32_t kRate = 48000;
+constexpr uint32_t kOutputBlockFrames = kRate / 100;
+constexpr uint32_t kOutputQueueDepth = 3;
+
+enum class SpeakerLayout : uint8_t { Stereo, Surround51 };
 
 class OutputError:public std::runtime_error {
 public:
@@ -38,8 +42,9 @@ public:
 
 // Returns after native output initialization succeeds; startup failures retain
 // the actual platform HRESULT rather than publishing a usable device.
-// the platform output pulls interleaved stereo float frames from render
-void StartOutput(std::function<void(float* out, uint32_t frames)> render);
+// The platform output pulls interleaved float frames in speaker-mask order.
+void StartOutput(std::function<void(float* out, uint32_t frames)> render,
+                 SpeakerLayout layout = SpeakerLayout::Stereo);
 
 // The host calls this outside the mixer callback. It waits for the callback and
 // native voice to release all PCM storage. A later session may start again.

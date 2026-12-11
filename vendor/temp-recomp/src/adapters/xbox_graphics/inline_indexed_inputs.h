@@ -223,6 +223,9 @@ public:
    used=available|declared;
   }else if(gpu::HasNativeVertexProgram(s)){
    if(!gpu::VertexInputUsage(*s.vs->native_program,used))throw std::invalid_argument("Unqualified source indexed native program inputs");
+   // With an FVF selected the program is the library's own. It also forwards
+   // outputs the FVF does not have, which DrawVertices leaves without a source.
+   if(!(s.vs_handle&1)&&(declared&1))used&=uint16_t(available|declared|current);
   }else{
    // A declaration without a program selects the existing native fixed
    // pipeline. Keep every declared/raw input,including qualified current

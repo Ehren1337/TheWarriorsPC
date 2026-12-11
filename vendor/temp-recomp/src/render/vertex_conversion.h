@@ -1,5 +1,5 @@
 // From the project's modified XboxXBERecomp vertex runtime. Existing terms apply.
-// See the bundled vendor/xbox-xbe-recomp/LICENSE.
+// See the bundled vendor/licenses/XboxXBERecomp/LICENSE.
 #pragma once
 
 #include "vertex_layout.h"

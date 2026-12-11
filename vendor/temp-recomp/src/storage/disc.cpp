@@ -32,6 +32,10 @@ SOFTWARE.
 #include <cstring>
 #include <limits>
 #include <utility>
+#ifndef _WIN32
+#include <cerrno>
+#include <sys/stat.h>
+#endif
 
 namespace kernel {
 
@@ -63,10 +67,35 @@ struct Disc::DirectoryScratch {
     std::vector<uint8_t> table;
     std::vector<bool> seen;
     std::vector<uint32_t> pending;
+    std::vector<uint32_t> entries;
 };
 
 Disc::~Disc() {
     temp_recomp::storage::ClosePositionedReadFile(file_);
+}
+
+uint64_t Disc::ImageSize(std::error_code& error) const noexcept {
+#ifdef _WIN32
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(reinterpret_cast<HANDLE>(file_), &size)) {
+        error = {static_cast<int>(GetLastError()), std::system_category()};
+        return 0;
+    }
+    const auto bytes = size.QuadPart;
+#else
+    struct stat info{};
+    if (fstat(static_cast<int>(file_), &info) != 0) {
+        error = {errno, std::generic_category()};
+        return 0;
+    }
+    const auto bytes = info.st_size;
+#endif
+    if (bytes < 0) {
+        error = std::make_error_code(std::errc::io_error);
+        return 0;
+    }
+    error.clear();
+    return static_cast<uint64_t>(bytes);
 }
 
 // Images are read-only. Tiny reads reuse one bounded block per reading thread;
@@ -116,7 +145,9 @@ bool Disc::Open(const std::filesystem::path& path, std::string& error) {
         std::memcpy(&sector, volume + 0x14, 4);
         std::memcpy(&size, volume + 0x18, 4);
         std::memcpy(&next.time_, volume + 0x1C, 8);
-        next.root_ = {{}, base + uint64_t(sector) * kSector, size, true, {}};
+        next.root_.offset = base + uint64_t(sector) * kSector;
+        next.root_.size = size;
+        next.root_.dir = true;
         next.ascii_ordered_ = UsesDiscAsciiCollation();
         DirectoryScratch scratch;
         if (!next.ReadDir(next.root_, 0, scratch)) {
@@ -129,6 +160,7 @@ bool Disc::Open(const std::filesystem::path& path, std::string& error) {
         swap(path_, next.path_);
         swap(base_, next.base_);
         swap(time_, next.time_);
+        swap(directory_names_, next.directory_names_);
         swap(root_, next.root_);
         swap(ascii_ordered_, next.ascii_ordered_);
         return true;
@@ -148,35 +180,58 @@ bool Disc::ReadDir(Entry& dir, int depth, DirectoryScratch& scratch) {
     auto& todo = scratch.pending;
     todo.clear();
     todo.push_back(0);
+    size_t name_bytes = 0;
+    auto& entries = scratch.entries;
+    entries.clear();
     while (!todo.empty()) {
         uint32_t at = todo.back();
         todo.pop_back();
         if (at + kEntryHead > dir.size || seen[at / 4]) continue;
         seen[at / 4] = true;
         uint16_t left, right;
-        uint32_t sector, size;
         std::memcpy(&left, &table[at], 2);
         std::memcpy(&right, &table[at + 2], 2);
         if (left == 0xFFFF) continue;
-        std::memcpy(&sector, &table[at + 4], 4);
-        std::memcpy(&size, &table[at + 8], 4);
-        uint8_t attributes = table[at + 0xC], length = table[at + 0xD];
+        const uint8_t length = table[at + 0xD];
         if (at + kEntryHead + length > dir.size) continue;
         if (left) todo.push_back(uint32_t(left) * 4);
         if (right) todo.push_back(uint32_t(right) * 4);
-        dir.children.push_back({std::string(reinterpret_cast<const char*>(&table[at + kEntryHead]), length),
-                                base_ + uint64_t(sector) * kSector, size, (attributes & kFolder) != 0, {}});
+        entries.push_back(at);
+        name_bytes += size_t(length) + 1;
+    }
+    if (entries.empty()) return true;
+    auto names = std::make_unique_for_overwrite<char[]>(name_bytes);
+    auto* name_out = names.get();
+    auto storage = std::make_unique<Entry[]>(entries.size());
+    std::span<Entry> children(storage.get(), entries.size());
+    for (size_t i = 0; i < children.size(); ++i) {
+        const uint32_t at = entries[i];
+        uint32_t sector, size;
+        std::memcpy(&sector, &table[at + 4], 4);
+        std::memcpy(&size, &table[at + 8], 4);
+        const uint8_t attributes = table[at + 0xC], length = table[at + 0xD];
+        auto& child = children[i];
+        std::memcpy(name_out, &table[at + kEntryHead], length);
+        name_out[length] = '\0';
+        child.name = {name_out, length};
+        name_out += size_t(length) + 1;
+        child.offset = base_ + uint64_t(sector) * kSector;
+        child.size = size;
+        child.dir = (attributes & kFolder) != 0;
     }
     if (ascii_ordered_)
-        std::sort(dir.children.begin(), dir.children.end(),
+        std::sort(children.begin(), children.end(),
                   [](const Entry& a, const Entry& b) { return CompareDiscNames<true>(a.name, b.name) < 0; });
     else
-        std::sort(dir.children.begin(), dir.children.end(),
+        std::sort(children.begin(), children.end(),
                   [](const Entry& a, const Entry& b) { return CompareDiscNames<false>(a.name, b.name) < 0; });
-    // The parsed children own their names and positions before recursion
-    // reuses the directory buffers. Keep the read order across siblings.
-    for (Entry& child : dir.children)
+    // Publish the stable name block before recursion reuses the scratch table.
+    directory_names_.push_back(std::move(names));
+    // Keep the read order across siblings.
+    for (Entry& child : children)
         if (child.dir && !ReadDir(child, depth + 1, scratch)) return false;
+    dir.child_count_ = static_cast<uint32_t>(children.size());
+    dir.children_ = std::move(storage);
     return true;
 }
 

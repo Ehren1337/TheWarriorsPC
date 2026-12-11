@@ -4,7 +4,9 @@
 
 #include <d3d12.h>
 #include <cstdint>
+#include <memory>
 #include <utility>
+#include <vector>
 #include <wrl/client.h>
 
 namespace temp_recomp {
@@ -17,6 +19,8 @@ class D3D12EncodedTexturePage {
     D3D12_GPU_VIRTUAL_ADDRESS base_ = 0;
     uint64_t capacity_ = 0;
     uint64_t used_ = 0;
+    uint64_t last_use_fence_ = 0;
+    uint64_t retained_epoch_ = 0;
 
 public:
     D3D12EncodedTexturePage() = default;
@@ -52,6 +56,29 @@ public:
         base_ = base;
         capacity_ = capacity;
         return S_OK;
+    }
+
+    // Hold the raw buffer on the recording that will use it. Published
+    // image versions and reusable decoded slots have independent lifetimes.
+    void Retain(std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& owners, uint64_t epoch) {
+        if (epoch && retained_epoch_ == epoch) return;
+        owners.push_back(buffer_);
+        retained_epoch_ = epoch;
+    }
+
+    // The serialized renderer records the fence for each write or decode.
+    // An exhausted page is reusable only after actual GPU completion and
+    // after all immutable versions with addresses into it are gone.
+    void RecordUse(uint64_t fence) noexcept { last_use_fence_ = fence; }
+    static bool RewindExhausted(const std::shared_ptr<D3D12EncodedTexturePage>& page,
+                                uint64_t request_bytes, uint64_t completed) noexcept {
+        if (!page || completed == UINT64_MAX || !page->last_use_fence_ ||
+            completed < page->last_use_fence_ || request_bytes % 4 ||
+            request_bytes > page->capacity_ || request_bytes <= page->capacity_ - page->used_ ||
+            page.use_count() != 1) return false;
+        page->used_ = 0;
+        page->last_use_fence_ = 0;
+        return true;
     }
 
     HRESULT Append(ID3D12GraphicsCommandList& list, ID3D12Resource& staging, uint64_t offset,

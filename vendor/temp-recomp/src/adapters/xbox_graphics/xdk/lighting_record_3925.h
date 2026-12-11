@@ -11,6 +11,11 @@ struct LightingLayout3925 {
     static constexpr uint32_t table=0x480,capacity=0x484,enabled=0x488;
     static constexpr uint32_t stride=0x90,flags=0x68,next=0x8c;
 };
+struct LightingLayout4134 {
+    static constexpr uint32_t device_bytes=0x2ae0,material=0x9f0;
+    static constexpr uint32_t table=0x390,capacity=0x394,enabled=0x398;
+    static constexpr uint32_t stride=0x90,flags=0x68,next=0x8c;
+};
 struct LightingSnapshot3925 {
     gpu::Material material;
     std::optional<std::array<gpu::Light,8>> lights;
@@ -19,8 +24,7 @@ struct LightingSnapshot3925 {
 // Original light publication selects the first eight enabled-list nodes, not
 // the first eight API indices. The original CPU owns growth, relinking, default
 // creation, derived direction/spot values and every allocation/reference.
-template<class Memory>LightingSnapshot3925 CaptureLighting3925(uint32_t device,Memory&memory){
-    using L=LightingLayout3925;
+template<class L=LightingLayout3925,class Memory>LightingSnapshot3925 CaptureLighting3925(uint32_t device,Memory&memory){
     static_assert(L::material+sizeof(gpu::Material)<=L::device_bytes);
     static_assert(L::table+4<=L::device_bytes && L::capacity+4<=L::device_bytes &&
                   L::enabled+4<=L::device_bytes);

@@ -73,7 +73,8 @@ KERNEL_EXPORT(140, KeResumeThread, 1) { return ResumeThreadFromAddress(a[0]); }
 
 KERNEL_EXPORT(238, NtYieldExecution, 0) {
     SuspendPoint();
-    std::this_thread::yield();
+    if (temp_recomp::GuestCpu::Enabled()) temp_recomp::GuestCpu::YieldTurn();
+    else std::this_thread::yield();
     return kSuccess;
 }
 
@@ -119,15 +120,21 @@ KERNEL_EXPORT(206, NtQueueApcThread, 5) {
 // Keep the shared Thread layout so older SDK builds can link the same exports.
 static_assert(std::atomic_ref<int>::required_alignment <= alignof(int));
 
-KERNEL_EXPORT(148, KeSetPriorityThread, 2) {
-    auto thread = ThreadAt(a[0]);
+static uint32_t SetThreadPriority(uint32_t kthread, int32_t value, int32_t absolute) {
+    auto thread = ThreadAt(kthread);
     if (!thread) return 0;
-    return uint32_t(std::atomic_ref(thread->priority).exchange(int32_t(a[1]), std::memory_order_relaxed));
+    thread->cpu_priority.store(absolute, std::memory_order_relaxed);
+    if (temp_recomp::GuestCpu::Enabled()) temp_recomp::GuestCpu::Refresh(thread.get());
+    return uint32_t(std::atomic_ref(thread->priority).exchange(value, std::memory_order_relaxed));
 }
+
+KERNEL_EXPORT(148, KeSetPriorityThread, 2) { return SetThreadPriority(a[0], int32_t(a[1]), int32_t(a[1])); }
 
 KERNEL_EXPORT(124, KeQueryBasePriorityThread, 1) {
     auto thread = ThreadAt(a[0]);
     return thread ? uint32_t(std::atomic_ref(thread->priority).load(std::memory_order_relaxed)) : 0;
 }
 
-KERNEL_EXPORT(143, KeSetBasePriorityThread, 2) { return kimpl_KeSetPriorityThread(ctx, a); }
+KERNEL_EXPORT(143, KeSetBasePriorityThread, 2) {
+    return SetThreadPriority(a[0], int32_t(a[1]), temp_recomp::GuestCpu::BasePriority(int32_t(a[1])));
+}

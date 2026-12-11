@@ -37,6 +37,8 @@ SOFTWARE.
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
+#include <string_view>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -113,11 +115,13 @@ std::string Upper(std::string s) {
     return s;
 }
 
+using temp_recomp::storage::ExactHostFileProbe;
 using temp_recomp::storage::MatchesFoldedMountPrefix;
 using temp_recomp::storage::NormalizeMountPath;
 
 // host lookup that ignores case on file systems that do not
-fs::path MatchCase(fs::path dir, std::string_view suffix, fs::file_status* regular_file) {
+fs::path MatchCase(fs::path dir, std::string_view suffix, fs::file_status* regular_file,
+                   ExactHostFileProbe probe) {
 #ifdef TEMP_RECOMP_TRACY
     ZoneNamedN(path_resolution, "Native file path resolution", TraceAssetIo());
     if (path_resolution.IsActive()) {
@@ -127,8 +131,16 @@ fs::path MatchCase(fs::path dir, std::string_view suffix, fs::file_status* regul
         ZoneValueV(path_resolution, count);
     }
 #endif
-    return temp_recomp::storage::ResolveHostPath(std::move(dir), suffix, regular_file);
+    return temp_recomp::storage::ResolveHostPath(std::move(dir), suffix, regular_file, probe);
 }
+
+constexpr uint32_t kHostWriteAccess = 0x52000006;
+#ifdef _WIN32
+bool IsProtectedHostRead(uint32_t access, uint32_t sharing, uint32_t options) noexcept {
+    constexpr uint32_t read_access = 0x80000001;
+    return (access & read_access) && !(access & kHostWriteAccess) && !(sharing & 2) && !(options & 8);
+}
+#endif
 
 // A guest read-only handle that denies write sharing can safely use CRT read
 // buffering only when the host also excludes writers. Mutable/shared streams
@@ -136,18 +148,15 @@ fs::path MatchCase(fs::path dir, std::string_view suffix, fs::file_status* regul
 FILE* OpenHostStream(const std::string& host, const char* mode, uint32_t access,
                      uint32_t sharing, uint32_t options, bool& protected_read) {
     protected_read = false;
-    constexpr uint32_t kWrite = 0x52000006;
 #ifdef _WIN32
-    constexpr uint32_t kRead = 0x80000001;
-    if (mode[0] == 'r' && (access & kRead) && !(access & kWrite) &&
-        !(sharing & 2) && !(options & 8)) {  // no write sharing / unbuffered I/O
+    if (mode[0] == 'r' && IsProtectedHostRead(access, sharing, options)) {
         FILE* fp = _fsopen(host.c_str(), "rb", _SH_DENYWR);
         protected_read = fp != nullptr;
         return fp;  // Never evade a sharing failure by retrying writable.
     }
 #endif
     FILE* fp = std::fopen(host.c_str(), mode);
-    if (!fp && !(access & kWrite) && std::strcmp(mode, "r+b") == 0) fp = std::fopen(host.c_str(), "rb");
+    if (!fp && !(access & kHostWriteAccess) && std::strcmp(mode, "r+b") == 0) fp = std::fopen(host.c_str(), "rb");
     return fp;
 }
 
@@ -179,25 +188,26 @@ struct File : Object {
     HANDLE metadata_handle = INVALID_HANDLE_VALUE; // owns DELETE,never grants data I/O
 #endif
     bool protected_read = false;  // host denies writers for this read-only guest handle
-    uint64_t read_cursor = 0;  // actual FILE position, independent of guest f.pos
     bool read_cursor_valid = false;  // touched only while io is held
     bool flush_failed = false;  // a failed stdio flush can discard buffered output
-#ifdef TEMP_RECOMP_CHUNK_STORAGE
-    std::unique_ptr<temp_recomp::storage::ChunkFile> packed;
-    bool packed_checked = false;
-    std::optional<temp_recomp::storage::ChunkEntry> packed_info;
-    std::vector<temp_recomp::storage::ChunkEntry> packed_entries;
-#endif
-    const Disc::Entry* entry = nullptr;  // on the disc image instead of a host path
-    bool dir = false;
-    uint64_t pos = 0;
-    std::vector<fs::directory_entry> entries;
-    std::vector<const Disc::Entry*> disc_entries;
-    size_t next = 0;
-    bool listed = false;
+    const bool dir;
     bool delete_on_close = false;
+    // FILE_SYNCHRONOUS_IO_ALERT or _NONALERT: only then does a transfer move the file position. An
+    // asynchronous handle names each offset and keeps the position it was last set to.
+    bool synchronous = true;
+    // Asynchronous without the file cache: on the console each read goes to the drive, so the call returns
+    // STATUS_PENDING and the status block and event carry the result.
+    bool device_queued = false;
+#ifdef TEMP_RECOMP_CHUNK_STORAGE
+    bool packed_checked = false;
+    std::unique_ptr<temp_recomp::storage::ChunkFile> packed;
+    std::optional<temp_recomp::storage::ChunkEntry> packed_info;
+#endif
+    uint64_t read_cursor = 0;  // actual FILE position, independent of guest f.pos
+    const Disc::Entry* entry = nullptr;  // on the disc image instead of a host path
+    uint64_t pos = 0;
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
-    File() : Object(ObjType::File) {}
+    File() : File(false) {}
     ~File() override {
 #ifdef _WIN32
         if(metadata_handle!=INVALID_HANDLE_VALUE)::CloseHandle(metadata_handle);
@@ -208,7 +218,34 @@ struct File : Object {
             fs::remove(host, ec);
         }
     }
+private:
+    friend struct DirectoryFile;
+    explicit File(bool directory) : Object(ObjType::File), dir(directory) {}
 };
+
+struct DirectoryFile final : File {
+    DirectoryFile() : File(true) {}
+
+    std::vector<fs::directory_entry> entries;
+    std::vector<const Disc::Entry*> disc_entries;
+#ifdef TEMP_RECOMP_CHUNK_STORAGE
+    std::vector<temp_recomp::storage::ChunkEntry> packed_entries;
+#endif
+    size_t next = 0;
+    bool listed = false;
+    bool disc_filtered = false;
+};
+
+std::shared_ptr<File> MakeFileObject(bool directory) {
+    if (directory) return std::make_shared<DirectoryFile>();
+    return std::make_shared<File>();
+}
+
+// Create options 0x10 FILE_SYNCHRONOUS_IO_ALERT, 0x20 _NONALERT, 0x8 FILE_NO_INTERMEDIATE_BUFFERING
+void SetIoMode(File& f, uint32_t options) {
+    f.synchronous = (options & 0x30) != 0;
+    f.device_queued = !f.dir && !f.synchronous && (options & 0x8);
+}
 
 // Caller holds f.io. Flush may discard input buffering on some hosts.
 bool FlushStream(File& f) {
@@ -261,8 +298,8 @@ void FillNetworkInfo(uint32_t out, const FILE_BASIC_INFO& basic, const FILE_STAN
 }
 #endif
 
-bool WildMatch(const std::string& pat, const std::string& s) {
-    size_t p = 0, i = 0, star = std::string::npos, mark = 0;
+bool WildMatch(std::string_view pat, std::string_view s) {
+    size_t p = 0, i = 0, star = std::string_view::npos, mark = 0;
     while (i < s.size()) {
         if (p < pat.size() && (pat[p] == '?' || std::toupper(uint8_t(pat[p])) == std::toupper(uint8_t(s[i])))) {
             p++;
@@ -270,7 +307,7 @@ bool WildMatch(const std::string& pat, const std::string& s) {
         } else if (p < pat.size() && pat[p] == '*') {
             star = p++;
             mark = i;
-        } else if (star != std::string::npos) {
+        } else if (star != std::string_view::npos) {
             p = star + 1;
             i = ++mark;
         } else {
@@ -302,9 +339,30 @@ std::shared_ptr<File> FileFromHandle(uint32_t h) {
     return std::static_pointer_cast<File>(std::move(o));
 }
 
-std::string ObjectName(uint32_t attrs, uint32_t* root = nullptr) {
-    if (root) *root = R32(attrs);
+std::string RootedName(std::string_view name, uint32_t root_handle) {
+    if (!root_handle) return {};
+    const auto root = FileFromHandle(root_handle);
+    if (!root) return {};
+
+    std::string full;
+    full.reserve(root->xbox.size() + 1 + name.size());
+    full.append(root->xbox);
+    full.push_back('\\');
+    full.append(name);
+    return NormalizeMountPath(std::move(full));
+}
+
+std::string ObjectName(uint32_t attrs) {
     return ReadAnsiString(R32(attrs + 4));
+}
+
+std::string OpenObjectName(uint32_t attrs) {
+    auto name = ObjectName(attrs);
+    // The handle must retain the same rooted name used for this lookup.
+    // A later relative open cannot depend on the parent handle staying open.
+    auto full = RootedName(name, R32(attrs));
+    if (!full.empty()) return full;
+    return name;
 }
 
 void Complete(uint32_t event, uint32_t apc, uint32_t apc_ctx, uint32_t iosb) {
@@ -334,7 +392,7 @@ std::string ReadCString(uint32_t va, size_t max) {
     return s;
 }
 
-void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
+void MountDefaults(const std::string& game_dir, const std::string& data_dir, std::string_view image_path) {
     std::lock_guard<std::mutex> lock(g_links_lock);
     fs::path d = data_dir;
     g_hdd_root = fs::absolute(d).lexically_normal();
@@ -348,9 +406,12 @@ void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
         std::error_code ec;
         fs::create_directories(v, ec);
     }
-    g_links["\\??\\D:"] = "\\Device\\CdRom0";
+    // A title started from a disc folder (a demo launcher, for one) finds its files under D: there.
+    const std::string folder = temp_recomp::DiscImageFolder(image_path);
+    g_links["\\??\\D:"] = "\\Device\\CdRom0" + folder;
     const Disc* disc = MountedDisc();
-    LOGI("files: D: is %s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(), data_dir.c_str());
+    LOGI("files: D: is %s%s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(),
+         folder.c_str(), data_dir.c_str());
 }
 
 #include "utility_mount.inc"
@@ -375,20 +436,124 @@ std::string QuerySymbolicLink(const std::string& link) {
 
 namespace {
 
+using HostStream = std::unique_ptr<FILE, decltype(&std::fclose)>;
+
+struct ProtectedHostOpen {
+    HostStream stream{nullptr, std::fclose};
+    std::string path;
+
+    ExactHostFileProbe ForOpen(bool regular_read, uint32_t access, uint32_t sharing, uint32_t options) noexcept {
+#if defined(_WIN32) && !defined(TEMP_RECOMP_CHUNK_STORAGE)
+        if (regular_read && IsProtectedHostRead(access, sharing, options))
+            return {TryExact, this};
+#else
+        (void)regular_read;
+        (void)access;
+        (void)sharing;
+        (void)options;
+#endif
+        return {};
+    }
+
+#if defined(_WIN32) && !defined(TEMP_RECOMP_CHUNK_STORAGE)
+private:
+    static bool IsOrdinaryFilePath(std::wstring_view path) noexcept {
+        if (path.size() < 4 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') ||
+            path.find(L':', 2) != path.npos)
+            return false;
+        const auto name = path.substr(path.find_last_of(L"\\/") + 1);
+        auto stem = name.substr(0, name.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ') stem.remove_suffix(1);
+        if (stem.empty()) return false;
+        if (stem.size() > 7) return true;
+
+        const auto same = [stem](std::wstring_view device) {
+            return std::equal(stem.begin(), stem.end(), device.begin(), device.end(), [](wchar_t a, wchar_t b) {
+                return (a >= L'a' && a <= L'z' ? a - L'a' + L'A' : a) == b;
+            });
+        };
+        if (same(L"CON") || same(L"PRN") || same(L"AUX") || same(L"NUL") ||
+            same(L"CONIN$") || same(L"CONOUT$")) return false;
+        if (stem.size() == 4) {
+            const wchar_t digit = stem.back();
+            if ((digit >= L'1' && digit <= L'9') || digit == 0xb9 || digit == 0xb2 || digit == 0xb3) {
+                const auto prefix = stem.substr(0, 3);
+                if (CompareStringOrdinal(prefix.data(), 3, L"COM", 3, TRUE) == CSTR_EQUAL ||
+                    CompareStringOrdinal(prefix.data(), 3, L"LPT", 3, TRUE) == CSTR_EQUAL)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    static ExactHostFileProbe::Result TryExact(const fs::path& exact, void* request) {
+        using Result = ExactHostFileProbe::Result;
+        auto& opened = *static_cast<ProtectedHostOpen*>(request);
+        if (!IsOrdinaryFilePath(exact.native())) return Result::Unknown;
+        std::string narrow;
+        try {
+            narrow = exact.string();
+            // Reuse a handle only for the exact path the normal CRT open would get.
+            if (fs::path(narrow).native() != exact.native()) return Result::Unknown;
+        } catch (const std::system_error&) {
+            return Result::Unknown;
+        }
+
+        // A CRT-side failure may leave the last native error untouched.
+        if (_set_doserrno(0) != 0) return Result::Unknown;
+        HostStream stream(_fsopen(narrow.c_str(), "rb", _SH_DENYWR), std::fclose);
+        if (!stream) {
+            unsigned long status = 0;
+            if (_get_doserrno(&status) == 0 &&
+                (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND))
+                return Result::Missing;
+            return Result::Unknown;
+        }
+        const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+        FILE_STANDARD_INFO info{};
+        if (handle == INVALID_HANDLE_VALUE || GetFileType(handle) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandleEx(handle, FileStandardInfo, &info, sizeof(info)) ||
+            info.Directory || info.DeletePending)
+            return Result::Unknown;
+        opened.path = std::move(narrow);
+        opened.stream = std::move(stream);
+        return Result::Regular;
+    }
+#endif
+};
+
 struct Target {
     std::string host;                    // empty on the disc image or unmapped
     bool disc = false;                   // on the mounted disc image
+    bool canonical_request = false;      // original name needs no normalization
     const Disc::Entry* entry = nullptr;  // there: the file or folder, null when missing
 };
 
-Target Resolve(const std::string& xbox_path, uint32_t root_handle, fs::file_status* regular_file = nullptr) {
-    std::string p = NormalizeMountPath(xbox_path);
-    if (root_handle) {
-        if (auto f = FileFromHandle(root_handle)) p = NormalizeMountPath(f->xbox + "\\" + p);
+Target Resolve(const std::string& xbox_path, uint32_t root_handle, fs::file_status* regular_file = nullptr,
+               ExactHostFileProbe probe = {}, ProtectedHostOpen* opened = nullptr) {
+    // Keep the guest spelling borrowed until normalization or an alias changes it.
+    std::string rewritten = RootedName(xbox_path, root_handle);
+    std::string_view p = rewritten.empty() ? xbox_path : rewritten;
+    const bool borrowed = p.data() != rewritten.data();
+    const bool canonical_request = borrowed &&
+        p.find('/') == std::string_view::npos && p.find("\\\\") == std::string_view::npos &&
+        (p.size() <= 1 || p.back() != '\\');
+    if (borrowed && !canonical_request) {
+        rewritten = NormalizeMountPath(xbox_path);
+        p = rewritten;
     }
-    if (p.size() >= 2 && p[1] == ':') p.insert(0, "\\??\\");
+    if (p.size() >= 2 && p[1] == ':') {
+        if (p.data() == rewritten.data()) {
+            rewritten.insert(0, "\\??\\");
+        } else {
+            rewritten.reserve(4 + p.size());
+            rewritten.assign("\\??\\");
+            rewritten.append(p);
+        }
+        p = rewritten;
+    }
     std::unique_lock lock(g_links_lock);
-    temp_recomp::storage::ExpandMountAliases(p, g_links);
+    temp_recomp::storage::ExpandMountAliases(p, rewritten, g_links);
     const std::pair<const std::string, fs::path>* best = nullptr;
     for (auto& e : g_devices)
         if (MatchesFoldedMountPrefix(p, e.first))
@@ -403,7 +568,7 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle, fs::file_stat
     // A colon in a component would let fs::path treat it as a host drive.
     if (rest.find(':') != std::string_view::npos) return {};
     const Disc* disc = best->first == kCdRom ? MountedDisc() : nullptr;
-    if (disc && !DeveloperMovie().Enabled()) return {{}, true, disc->Find(rest)};
+    if (disc && !DeveloperMovie().Enabled()) return {{}, true, canonical_request, disc->Find(rest)};
 
     if (disc) {
         std::vector<std::string> parts;
@@ -413,13 +578,14 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle, fs::file_stat
             parts.emplace_back(part);
         // The link lock also serializes opt-in movie selection.
         DeveloperMovie().Remap(parts);
-        return {{}, true, disc->Find(parts)};
+        return {{}, true, canonical_request, disc->Find(parts)};
     }
     // Own the selected root for this request before the mount table can change.
     // Utility lookups still serialize with the existing cache cleanup.
     fs::path root = best->second;
     if (!utility) lock.unlock();
-    const auto path = MatchCase(std::move(root), rest, regular_file);
+    const auto path = MatchCase(std::move(root), rest, regular_file, probe);
+    if (opened && opened->stream) return {std::move(opened->path)};
     auto host = path.string();
     // OpenHostStream receives the narrow path. Reuse status only if it names the same path.
     if (regular_file && fs::is_regular_file(*regular_file) && fs::path(host).native() != path.native())
@@ -428,28 +594,37 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle, fs::file_stat
 }
 
 // the disc image is read only: nothing on it is created, replaced or written
-uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t handle_out, uint32_t iosb, uint32_t disposition,
+uint32_t OpenOnDisc(const Target& target, std::string&& name, uint32_t handle_out, uint32_t iosb, uint32_t disposition,
                     uint32_t options) {
+    const auto* e = target.entry;
     if (!e && (disposition == 1 || disposition == 4)) {  // FILE_OPEN or FILE_OVERWRITE need an existing file
         LOG_FIRST(200, "missing %s", name.c_str());
         IoStatus(iosb, kObjectNameNotFound, 5);
         return kObjectNameNotFound;
     }
-    if (!e || (disposition != 1 && disposition != 3)) {
+    // A successful FILE_DELETE_ON_CLOSE open must be able to remove its entry.
+    if (!e || (disposition != 1 && disposition != 3) || (options & 0x1000)) {
         IoStatus(iosb, kAccessDenied, 0);
         return kAccessDenied;
+    }
+    if (!e->dir && (options & 1)) {  // FILE_DIRECTORY_FILE
+        IoStatus(iosb, kNotADirectory, 0);
+        return kNotADirectory;
     }
     if (e->dir && !(options & 1) && (options & 0x40)) {  // options 1 FILE_DIRECTORY_FILE, 0x40 FILE_NON_DIRECTORY_FILE
         IoStatus(iosb, kFileIsADirectory, 0);
         return kFileIsADirectory;
     }
-    auto f = std::make_shared<File>();
-    f->xbox = NormalizeMountPath(name);
+    auto f = MakeFileObject(e->dir);
+    if (target.canonical_request)
+        f->xbox = std::move(name);
+    else
+        f->xbox = NormalizeMountPath(name);
     f->entry = e;
-    f->dir = e->dir;
+    SetIoMode(*f, options);
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
-    LOG_FIRST(400, "open %s", name.c_str());
+    LOG_FIRST(400, "open %s", (target.canonical_request ? f->xbox : name).c_str());
     return kSuccess;
 }
 
@@ -457,16 +632,15 @@ uint32_t OpenOnDisc(const Disc::Entry* e, const std::string& name, uint32_t hand
 // Resolve read-only logical files/directories before consulting the host tree.
 // Their headers and sidecar directory times supply metadata even when no raw
 // payload or physical source subdirectory exists.
-std::optional<uint32_t> OpenOnPacked(const fs::path& host,const std::string& name,uint32_t root,
+std::optional<uint32_t> OpenOnPacked(const fs::path& host,const std::string& name,
                                     uint32_t handle_out,uint32_t iosb,uint32_t disposition,uint32_t options) {
     try {
         const auto* info=ChunkInfo(host);if(!info)return {};
         if((disposition!=1&&disposition!=3)||(options&0x1000)){IoStatus(iosb,kAccessDenied,0);return kAccessDenied;}
         if((options&1)&&!info->directory){IoStatus(iosb,0xC0000103,0);return 0xC0000103;} // STATUS_NOT_A_DIRECTORY
         if((options&0x40)&&info->directory){IoStatus(iosb,kFileIsADirectory,0);return kFileIsADirectory;}
-        auto f=std::make_shared<File>();f->host=host;f->xbox=NormalizeMountPath(name);
-        if(root)if(auto parent=FileFromHandle(root))f->xbox=NormalizeMountPath(parent->xbox+"\\"+name);
-        f->dir=info->directory;f->packed_info=*info;f->packed_checked=true;
+        auto f=MakeFileObject(info->directory);f->host=host;f->xbox=NormalizeMountPath(name);SetIoMode(*f,options);
+        f->packed_info=*info;f->packed_checked=true;
         if(!f->dir){f->packed=OpenChunked(host);if(!f->packed)throw std::runtime_error("Packed file missing from inventory");}
         W32(handle_out,NewHandle(f));IoStatus(iosb,kSuccess,1);return kSuccess;
     }catch(const std::exception& error){LOGW("packed filesystem open failed: %s",error.what());IoStatus(iosb,kUnsuccessful,0);return kUnsuccessful;}
@@ -546,12 +720,13 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     ZoneNamedN(file_open, "Native file create-open", TraceAssetIo());
 #endif
     uint32_t handle_out = a[0], access = a[1], attrs = a[2], iosb = a[3], disposition = a[7], options = a[8];
-    uint32_t root;
-    std::string name = ObjectName(attrs, &root);
+    std::string name = OpenObjectName(attrs);
     const bool reuse_status = disposition == 1 && CanReuseOpenStatus(access, options);
     fs::file_status path_status;
-    Target t = Resolve(name, root, reuse_status ? &path_status : nullptr);
-    if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, disposition, options);
+    ProtectedHostOpen opened;
+    Target t = Resolve(name, 0, reuse_status ? &path_status : nullptr,
+                       opened.ForOpen(reuse_status, access, a[6], options), &opened);
+    if (t.disc) return OpenOnDisc(t, std::move(name), handle_out, iosb, disposition, options);
     const std::string& host = t.host;
     if (host.empty()) {
         LOGW("NtCreateFile: no mapping for %s", name.c_str());
@@ -559,7 +734,7 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         return kObjectPathNotFound;
     }
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
-    if(auto status=OpenOnPacked(host,name,root,handle_out,iosb,disposition,options))return *status;
+    if(auto status=OpenOnPacked(host,name,handle_out,iosb,disposition,options))return *status;
 #endif
     std::error_code ec;
     if (!fs::is_regular_file(path_status)) path_status = fs::status(host, ec);
@@ -596,10 +771,9 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
             IoStatus(iosb, kFileIsADirectory, 0);
             return kFileIsADirectory;
         }
-        auto f = std::make_shared<File>();
+        auto f = std::make_shared<DirectoryFile>();
         f->host = host;
         f->xbox = NormalizeMountPath(name);
-        f->dir = true;
         W32(handle_out, NewHandle(f));
         IoStatus(iosb, kSuccess, info);
         return kSuccess;
@@ -661,9 +835,10 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         W32(handle_out,NewHandle(f));IoStatus(iosb,kSuccess,info);return kSuccess;
     }
 #endif
-    bool protected_read = false;
-    FILE* fp = OpenHostStream(host, mode, a[1], a[6], options, protected_read);
-    if (!fp) {
+    bool protected_read = bool(opened.stream);
+    if (!opened.stream)
+        opened.stream.reset(OpenHostStream(host, mode, a[1], a[6], options, protected_read));
+    if (!opened.stream) {
         LOGW("NtCreateFile: cannot open %s", host.c_str());
         IoStatus(iosb, kAccessDenied, 0);
         return kAccessDenied;
@@ -671,12 +846,13 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     auto f = std::make_shared<File>();
     f->host = host;
     f->xbox = NormalizeMountPath(name);
-    f->fp = fp;
+    f->fp = opened.stream.release();
     f->protected_read = protected_read;
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
     f->packed=std::move(packed);f->packed_checked=true;
 #endif
     f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
+    SetIoMode(*f, options);
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
     LOG_FIRST(400, "open %s", name.c_str());
@@ -689,15 +865,17 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
 #endif
     // same as create with FILE_OPEN
     uint32_t handle_out = a[0], attrs = a[2], iosb = a[3], options = a[5];
-    uint32_t root;
-    std::string name = ObjectName(attrs, &root);
+    std::string name = OpenObjectName(attrs);
     fs::file_status path_status;
-    Target t = Resolve(name, root, CanReuseOpenStatus(a[1], options) ? &path_status : nullptr);
-    if (t.disc) return OpenOnDisc(t.entry, name, handle_out, iosb, 1, options);
+    const bool reuse_status = CanReuseOpenStatus(a[1], options);
+    ProtectedHostOpen opened;
+    Target t = Resolve(name, 0, reuse_status ? &path_status : nullptr,
+                       opened.ForOpen(reuse_status, a[1], a[4], options), &opened);
+    if (t.disc) return OpenOnDisc(t, std::move(name), handle_out, iosb, 1, options);
     const std::string& host = t.host;
     std::error_code ec;
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
-    if(!host.empty())if(auto status=OpenOnPacked(host,name,root,handle_out,iosb,1,options))return *status;
+    if(!host.empty())if(auto status=OpenOnPacked(host,name,handle_out,iosb,1,options))return *status;
 #endif
     if (!host.empty() && !fs::is_regular_file(path_status)) path_status = fs::status(host, ec);
     if (!fs::exists(path_status)) {
@@ -715,10 +893,10 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
         IoStatus(iosb, kFileIsADirectory, 0);
         return kFileIsADirectory;
     }
-    auto f = std::make_shared<File>();
+    auto f = MakeFileObject(is_dir);
     f->host = host;
     f->xbox = NormalizeMountPath(name);
-    f->dir = is_dir;
+    SetIoMode(*f, options);
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
     try {f->packed=OpenChunked(host);f->packed_checked=true;}catch(const std::exception& error){LOGW("chunked asset open failed: %s",error.what());IoStatus(iosb,kUnsuccessful,0);return kUnsuccessful;}
     if(f->packed&&(options&0x1000)){IoStatus(iosb,kAccessDenied,0);return kAccessDenied;}
@@ -731,18 +909,36 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
             W32(handle_out,NewHandle(f));IoStatus(iosb,kSuccess,1);return kSuccess;
         }
 #endif
-        f->fp = OpenHostStream(host, "r+b", a[1], a[4], options, f->protected_read);
-        if (!f->fp) return kAccessDenied;
+        if (opened.stream) {
+            f->fp = opened.stream.release();
+            f->protected_read = true;
+        } else {
+            f->fp = OpenHostStream(host, "r+b", a[1], a[4], options, f->protected_read);
+        }
+        if (!f->fp) {
+            IoStatus(iosb, kAccessDenied, 0);
+            return kAccessDenied;
+        }
     }
-    (void)options;
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, 1);
     return kSuccess;
 }
 
 // I/O completes before the call returns: the status block is written, then the file object, the event and the
-// APC are signalled (GetOverlappedResult without an event waits on the file handle)
+// APC are signalled (GetOverlappedResult without an event waits on the file handle). A request on an
+// asynchronous handle that fails at once with an error status was never pending: as in the console's I/O
+// manager its status block, file object, event and APC stay untouched (the event cleared, as the request
+// clears it first). XAPI ReadFile has put STATUS_PENDING in the OVERLAPPED, so a later GetOverlappedResult
+// returns TRUE. The Tao Feng demo reads ahead one block past the end of a file, sets the event itself when
+// that read fails, and shows its disc error if GetOverlappedResult fails when it closes the file.
 static uint32_t Finish(File& f, uint32_t status, uint32_t n, uint32_t event, uint32_t apc, uint32_t apc_ctx, uint32_t iosb) {
+    if ((status >> 30) >= 2) LOGI("io %s: status %08X after %u bytes", f.xbox.c_str(), status, n);
+    if (!f.synchronous && (status >> 30) == 3) {
+        if (event)
+            if (ObjectRef e = FromHandle(event)) ResetEvent(*e);
+        return status;
+    }
     IoStatus(iosb, status, n);
     SetEvent(f);
     Complete(event, apc, apc_ctx, iosb);
@@ -762,9 +958,9 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     if(f&&f->metadata_handle!=INVALID_HANDLE_VALUE){IoStatus(iosb,kAccessDenied,0);return kAccessDenied;}
 #endif
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
-    if (!f || (!f->fp && !f->entry && !f->packed)) return kInvalidHandle;
+    if (!f || (!f->fp && !f->entry && !f->packed)) {LOGI("io handle %08X: not a file",h);return kInvalidHandle;}
 #else
-    if (!f || (!f->fp && !f->entry)) return kInvalidHandle;
+    if (!f || (!f->fp && !f->entry)) {LOGI("io handle %08X: not a file",h);return kInvalidHandle;}
 #endif
     // Opt-in diagnostics only: keep ordinary I/O timing, completion and data
     // behavior unchanged. Requested bytes occupy the high32 value bits; low
@@ -826,7 +1022,7 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
                 TEMP_XBE_ZONE("Native compressed asset read");
                 auto host_write = temp_recomp::AdmitHostWrite(destination, chunk);
                 try {done=f->packed->Read(pos+n,destination,chunk);}
-                catch(const std::exception& error){f->pos=pos+n;LOGW("chunked asset read failed: %s",error.what());return Finish(*f,kUnsuccessful,n,event,apc,apc_ctx,iosb);}
+                catch(const std::exception& error){if(f->synchronous)f->pos=pos+n;LOGW("chunked asset read failed: %s",error.what());return Finish(*f,kUnsuccessful,n,event,apc,apc_ctx,iosb);}
             } else
 #endif
             if (f->entry) {
@@ -843,7 +1039,7 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
             if (done < chunk) break;
         }
     }
-    f->pos = pos + n;
+    if (f->synchronous) f->pos = pos + n;
     if (host_stream && f->protected_read && n == len &&
         !std::feof(f->fp) && !std::ferror(f->fp)) {
         f->read_cursor = pos + n;
@@ -859,7 +1055,11 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
             return Finish(*f, kUnsuccessful, n, event, apc, apc_ctx, iosb);
         if (!n) return Finish(*f, kEndOfFile, 0, event, apc, apc_ctx, iosb);
     }
-    return Finish(*f, kSuccess, n, event, apc, apc_ctx, iosb);
+    const uint32_t status = Finish(*f, kSuccess, n, event, apc, apc_ctx, iosb);
+    // The drive has already finished it: the status block, event and APC are set before the caller sees
+    // STATUS_PENDING, an order the console allows too. A title may treat a short synchronous read as an
+    // error (Burnout 2 reads 0x20000 bytes of a smaller file and takes the length from the status block).
+    return !write && f->entry && f->device_queued ? kPending : status;
 }
 
 KERNEL_EXPORT(219, NtReadFile, 8) { return Transfer(a, false, 0); }
@@ -871,13 +1071,7 @@ KERNEL_EXPORT(237, NtWriteFileGather, 8) { return Transfer(a, true, a[5]); }
 #ifdef _WIN32
 // Call with the file object's I/O lock held.
 static uint32_t QueryHostFileInformation(const File& file, HANDLE handle, uint32_t iosb,
-                                         uint32_t out, uint32_t len, uint32_t cls) {
-    const uint32_t need = cls == 4 ? 0x28 : cls == 5 ? 0x18 : cls == 34 ? 0x38 : 0;
-    if (!need || len < need) {
-        const auto status = need ? kBufferTooSmall : kInvalidParameter;
-        IoStatus(iosb, status, 0);
-        return status;
-    }
+                                         uint32_t out, uint32_t need, uint32_t cls) {
     FILE_BASIC_INFO basic{};
     FILE_STANDARD_INFO standard{};
     if (!temp_recomp::QueryOpenFileInformation(handle, cls, basic, standard)) {
@@ -885,6 +1079,7 @@ static uint32_t QueryHostFileInformation(const File& file, HANDLE handle, uint32
         IoStatus(iosb, status, 0);
         return status;
     }
+    std::memset(HostPtr(out), 0, need);
     if (cls == 5) {
         W64(out, uint64_t(standard.AllocationSize.QuadPart));
         W64(out + 8, uint64_t(standard.EndOfFile.QuadPart));
@@ -907,30 +1102,38 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
     ZoneNamedN(file_metadata, "Native file metadata query", TraceAssetIo());
     if (file_metadata.IsActive()) ZoneValueV(file_metadata, a[4]);
 #endif
-    uint32_t h = a[0], iosb = a[1], out = a[2], len = a[3], cls = a[4];
-    auto f = FileFromHandle(h);
-    if (!f) return kInvalidHandle;
-    std::memset(HostPtr(out), 0, len);
+    const uint32_t iosb = a[1], out = a[2], len = a[3], cls = a[4];
+    const auto finish = [&](uint32_t status, uint32_t count = 0) {
+        IoStatus(iosb, status, count);
+        return status;
+    };
+    const auto f = FileFromHandle(a[0]);
+    if (!f) return finish(kInvalidHandle);
     const uint32_t need = temp_recomp::FileQueryInformationBytes(cls);
-    if (need && len < need) {
-        IoStatus(iosb, kBufferTooSmall, 0);
-        return kBufferTooSmall;
+    if (!need) {
+        LOG_FIRST(8, "NtQueryInformationFile: class %u", cls);
+        return finish(kInvalidParameter);
     }
+    if (len < need) return finish(kBufferTooSmall);
+    if (!out) return finish(kInvalidParameter);
     // Position and mode are logical handle state, not disk metadata.
     if (cls == 14) {
         std::lock_guard<std::mutex> lock(f->io);
         W64(out, f->pos);
-        IoStatus(iosb, kSuccess, need);
-        return kSuccess;
+        return finish(kSuccess, need);
     }
     if (cls == 16 || cls == 22) {
-        IoStatus(iosb, kSuccess, need);
-        return kSuccess;
+        W32(out, 0);
+        return finish(kSuccess, need);
+    }
+    if (cls == 6) {
+        W64(out, temp_recomp::FileIndexNumber(f->xbox));
+        return finish(kSuccess, need);
     }
 #ifdef _WIN32
     if (f->metadata_handle != INVALID_HANDLE_VALUE) {
         std::lock_guard<std::mutex> lock(f->io);
-        return QueryHostFileInformation(*f, f->metadata_handle, iosb, out, len, cls);
+        return QueryHostFileInformation(*f, f->metadata_handle, iosb, out, need, cls);
     }
     if (f->fp && (cls == 4 || cls == 5 || cls == 34)) {
         std::lock_guard<std::mutex> lock(f->io);
@@ -938,11 +1141,8 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
         if (!f->packed && !f->packed_info)
 #endif
         {
-            if (!f->protected_read && !FlushStream(*f)) {
-                IoStatus(iosb, kUnsuccessful, 0);
-                return kUnsuccessful;
-            }
-            return QueryHostFileInformation(*f, temp_recomp::storage::HostFileHandle(f->fp), iosb, out, len, cls);
+            if (!f->protected_read && !FlushStream(*f)) return finish(kUnsuccessful);
+            return QueryHostFileInformation(*f, temp_recomp::storage::HostFileHandle(f->fp), iosb, out, need, cls);
         }
     }
 #endif
@@ -950,10 +1150,7 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
     // streams cannot have pending writes and metadata does not touch their cursor.
     if (f->fp && !f->protected_read) {
         std::lock_guard<std::mutex> lock(f->io);
-        if (!FlushStream(*f)) {
-            IoStatus(iosb, kUnsuccessful, 0);
-            return kUnsuccessful;
-        }
+        if (!FlushStream(*f)) return finish(kUnsuccessful);
     }
     std::error_code ec;
     switch (cls) {
@@ -965,8 +1162,8 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
                 ToFileTime(fs::last_write_time(f->host, ec));
             for (int i = 0; i < 4; i++) W64(out + i * 8, t);
             W32(out + 0x20, f->dir ? 0x10 : 0x80);
-            IoStatus(iosb, kSuccess, need);
-            return kSuccess;
+            W32(out + 0x24, 0);
+            break;
         }
         case 5: {  // FileStandardInformation: query size exactly once
             uint64_t size = f->dir ? 0 : f->entry ? f->entry->size :
@@ -977,9 +1174,9 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
             W64(out, (size + 0xFFF) & ~0xFFFull);
             W64(out + 8, size);
             W32(out + 0x10, 1);  // NumberOfLinks
+            W32(out + 0x14, 0);
             G<uint8_t>(out + 0x15) = f->dir;  // Directory, after DeletePending
-            IoStatus(iosb, kSuccess, need);
-            return kSuccess;
+            break;
         }
         case 34:  // FileNetworkOpenInformation
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
@@ -988,12 +1185,12 @@ KERNEL_EXPORT(211, NtQueryInformationFile, 5) {
 #endif
             if (f->entry) FillNetworkInfo(out, *f->entry);
             else FillNetworkInfo(out, f->host);
-            IoStatus(iosb, kSuccess, need);
-            return kSuccess;
+            W32(out + 0x34, 0);
+            break;
         default:
-            LOG_FIRST(8, "NtQueryInformationFile: class %u", cls);
-            return kInvalidParameter;
+            return finish(kInvalidParameter);
     }
+    return finish(kSuccess, need);
 }
 
 static uint32_t SetOpenFileSize(File& file, uint32_t input, uint32_t length,
@@ -1046,8 +1243,18 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     std::error_code ec;
     switch (cls) {
         case 14: {  // guest position; do not confuse it with the actual FILE cursor
+            if (a[3] < sizeof(uint64_t)) {
+                constexpr uint32_t info_length_mismatch = 0xC0000004;
+                IoStatus(iosb, info_length_mismatch, 0);
+                return info_length_mismatch;
+            }
+            const uint64_t position = in ? R64(in) : UINT64_MAX;
+            if (position > INT64_MAX) {
+                IoStatus(iosb, kInvalidParameter, 0);
+                return kInvalidParameter;
+            }
             std::lock_guard<std::mutex> lock(f->io);
-            f->pos = R64(in);
+            f->pos = position;
             break;
         }
         case 13:  // disposition
@@ -1120,6 +1327,13 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     return kSuccess;
 }
 
+bool FilePhysicalSortKey(uint32_t handle, uint32_t& key) {
+    const auto file = FileFromHandle(handle);
+    if (!file) return false;
+    key = file->entry ? uint32_t(file->entry->offset >> 11) : 0;
+    return true;
+}
+
 KERNEL_EXPORT(218, NtQueryVolumeInformationFile, 5) {
     const uint32_t iosb = a[1], out = a[2], len = a[3], cls = a[4];
     const auto file = FileFromHandle(a[0]);
@@ -1151,7 +1365,7 @@ KERNEL_EXPORT(218, NtQueryVolumeInformationFile, 5) {
             if (file->entry) {
                 const auto* disc = MountedDisc();
                 if (!disc) return finish(kInvalidHandle);
-                space = ImageVolumeSpace(disc->Path(), error);
+                space = ImageVolumeSpace(disc->ImageSize(error));
             } else {
                 const fs::path* path = &file->host;
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
@@ -1193,18 +1407,19 @@ KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
         return finish(kInvalidParameter);
     }
     const std::lock_guard lock(f->io);
-    const bool refresh = !f->listed || (restart & 0xFF);
+    auto& listing = static_cast<DirectoryFile&>(*f);
+    const bool refresh = !listing.listed || (restart & 0xFF);
     if (refresh) {
         // XAPI can pass a nonnull, empty OBJECT_STRING for *.*.
         std::string pattern = mask ? ReadAnsiString(mask) : "*";
         if (pattern.empty()) pattern = "*";
-        f->listed = false;
+        listing.listed = false;
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
         if (f->packed_info) {
-            f->packed_entries.clear();
+            listing.packed_entries.clear();
             try {
                 for (auto& info : RuntimeChunks().mount->List(f->host)) {
-                    if (WildMatch(pattern, info.name)) f->packed_entries.push_back(std::move(info));
+                    if (WildMatch(pattern, info.name)) listing.packed_entries.push_back(std::move(info));
                 }
             } catch (const std::exception& error) {
                 LOGW("packed directory listing failed: %s", error.what());
@@ -1213,12 +1428,15 @@ KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
         } else
 #endif
         if (f->entry) {
-            f->disc_entries.clear();
-            for (const Disc::Entry& e : f->entry->children)
-                if (WildMatch(pattern, e.name)) f->disc_entries.push_back(&e);
+            listing.disc_filtered = pattern != "*";
+            listing.disc_entries.clear();
+            if (listing.disc_filtered) {
+                for (const auto& entry : f->entry->Children())
+                    if (WildMatch(pattern, entry.name)) listing.disc_entries.push_back(&entry);
+            }
         } else {
             const auto error = temp_recomp::storage::ReadHostDirectoryEntries(
-                f->host, f->entries, [&](const fs::directory_entry& entry) {
+                f->host, listing.entries, [&](const fs::directory_entry& entry) {
                     return WildMatch(pattern, entry.path().filename().string());
                 });
             if (error == std::errc::no_such_file_or_directory) return finish(kObjectPathNotFound);
@@ -1226,35 +1444,53 @@ KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
             if (error == std::errc::not_a_directory) return finish(kNotADirectory);
             if (error) return finish(kUnsuccessful);
         }
-        f->next = 0;
-        f->listed = true;
+        listing.next = 0;
+        listing.listed = true;
         LOG_FIRST(80, "directory %s mask %s restart %u", f->xbox.c_str(),
                   pattern.c_str(), restart & 0xff);
     }
-    size_t count=f->entry ? f->disc_entries.size() : f->entries.size();
-#ifdef TEMP_RECOMP_CHUNK_STORAGE
-    if(f->packed_info)count=f->packed_entries.size();
-#endif
-    if (f->next >= count) {
-        return finish(refresh ? kNoSuchFile : kNoMoreFiles);
+    const Disc::Entry* disc_entry = nullptr;
+    std::string host_name;
+    std::string_view fname;
+    if (f->entry) {
+        if (listing.disc_filtered) {
+            if (listing.next >= listing.disc_entries.size()) return finish(refresh ? kNoSuchFile : kNoMoreFiles);
+            disc_entry = listing.disc_entries[listing.next];
+        } else {
+            // The mounted catalog is immutable. A wildcard listing can read
+            // it in order without building a second list of pointers.
+            static const std::string wildcard = "*";
+            const auto children = f->entry->Children();
+            while (listing.next < children.size() && !WildMatch(wildcard, children[listing.next].name))
+                ++listing.next;
+            if (listing.next == children.size()) return finish(refresh ? kNoSuchFile : kNoMoreFiles);
+            disc_entry = &children[listing.next];
+        }
+        fname = disc_entry->name;
     }
-    const size_t i = f->next;
-    std::string fname =
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
-        f->packed_info ? f->packed_entries[i].name :
+    else if (f->packed_info) {
+        if (listing.next >= listing.packed_entries.size()) return finish(refresh ? kNoSuchFile : kNoMoreFiles);
+        fname = listing.packed_entries[listing.next].name;
+    }
 #endif
-        f->entry ? f->disc_entries[i]->name : f->entries[i].path().filename().string();
+    else {
+        if (listing.next >= listing.entries.size()) return finish(refresh ? kNoSuchFile : kNoMoreFiles);
+        host_name = listing.entries[listing.next].path().filename().string();
+        fname = host_name;
+    }
+    const size_t i = listing.next;
     uint32_t need = 0x40 + uint32_t(fname.size());
     if (len < need) return finish(kBufferTooSmall);
     if (!out) return finish(kInvalidParameter);
     std::memset(HostPtr(out), 0, need);
     // times, sizes and attributes sit at the same place
 #ifdef TEMP_RECOMP_CHUNK_STORAGE
-    if(f->packed_info){const auto& info=f->packed_entries[i];FillNetworkInfo(out+8,ToFileTime(info.modified),info.directory?0:info.size,info.directory);}
+    if(f->packed_info){const auto& info=listing.packed_entries[i];FillNetworkInfo(out+8,ToFileTime(info.modified),info.directory?0:info.size,info.directory);}
     else
 #endif
-    if (f->entry) FillNetworkInfo(out + 8, *f->disc_entries[i]);
-    else FillNetworkInfo(out + 8, f->entries[i].path());
+    if (disc_entry) FillNetworkInfo(out + 8, *disc_entry);
+    else FillNetworkInfo(out + 8, listing.entries[i].path());
     // FILE_DIRECTORY_INFORMATION has EndOfFile before AllocationSize, the reverse of the network info
     W32(out + 0x38, R32(out + 8 + 0x30));
     uint64_t alloc = R64(out + 8 + 0x20), eof = R64(out + 8 + 0x28);
@@ -1262,7 +1498,7 @@ KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
     W64(out + 0x30, alloc);
     W32(out + 0x3C, uint32_t(fname.size()));
     std::memcpy(HostPtr(out + 0x40), fname.data(), fname.size());
-    ++f->next;
+    ++listing.next;
     IoStatus(iosb, kSuccess, need);
     Complete(event, apc, apc_ctx, iosb);
     return kSuccess;

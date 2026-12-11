@@ -36,6 +36,9 @@ struct Pad {
     bool operator==(const Pad&) const = default;
 };
 
+// How the controller's buttons are marked. Unknown: none, a generic one, or one with another button layout.
+enum class PadStyle : uint8_t { Unknown, Xbox360, Xbox, PS3, PlayStation, Nintendo };
+
 // Call on the window thread before guest execution.
 void Init();
 
@@ -46,6 +49,7 @@ using RumbleMapper = void (*)(int port, uint16_t& left, uint16_t& right);
 // Optional callbacks apply after polling and before sending a rumble command,
 // respectively. Callbacks run outside the SDL device lock.
 Pad Poll(int port, PadMapper map = nullptr);
+PadStyle Style(int port);
 void Rumble(int port, uint16_t left, uint16_t right, RumbleMapper map = nullptr);
 }  // namespace host
 

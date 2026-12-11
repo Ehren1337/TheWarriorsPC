@@ -109,6 +109,7 @@ public:
     ScopedReturnJournal&operator=(const ScopedReturnJournal&)=delete;
     ~ScopedReturnJournal(){if(publication_)publication_->Fail();}
     bool Pending()const{return count_!=0;}
+    bool AllowsDirectSourceRead() const noexcept { return !count_ && !failed_; }
     bool CopiesPending()const{
         Healthy();
         return count_!=0&&!(report_mask_|fence_mask_);

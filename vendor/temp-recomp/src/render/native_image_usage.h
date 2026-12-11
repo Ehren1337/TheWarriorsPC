@@ -37,21 +37,25 @@ inline uint8_t NativeSampledImageStages(const State&s)noexcept{
     const uint8_t kill_mask = s.fixed_pixel ? s.fixed_pixel->AlphaKillMask() : uint8_t(s.pixel_controls.alpha_kill_mask);
     // Local texture operations never require a sample from another stage.
     // Keep the dependency walk for the operation banks which can route samples.
-    if (std::all_of(operations.begin(), operations.end(),
-                    [](PixelTextureOp op) { return op <= PixelTextureOp::ClipPlane; })) {
-        const auto simple_sample = [](PixelTextureOp op) {
-            return op >= PixelTextureOp::Project2D && op <= PixelTextureOp::Cube;
-        };
-        const uint8_t local_reads = uint8_t(simple_sample(operations[0]) |
-            simple_sample(operations[1]) << 1 | simple_sample(operations[2]) << 2 |
-            simple_sample(operations[3]) << 3);
+    static_assert(uint8_t(PixelTextureOp::Zero) == 0 && uint8_t(PixelTextureOp::Project2D) == 1 &&
+                  uint8_t(PixelTextureOp::Project3D) == 2 && uint8_t(PixelTextureOp::Cube) == 3 &&
+                  uint8_t(PixelTextureOp::PassThrough) == 4 && uint8_t(PixelTextureOp::ClipPlane) == 5);
+    const uint32_t operation_bytes = PixelTextureModeBytes(s.pixel_texture);
+    constexpr uint32_t local_bias = (127 - uint8_t(PixelTextureOp::ClipPlane)) * 0x01010101u;
+    if (PixelTextureModeBytesFit(operation_bytes, local_bias)) {
+        // A local operation samples with either of its low two bits set,
+        // except for pass-through and clip, which both have bit 2 set.
+        const uint32_t sample_flags = (operation_bytes | (operation_bytes >> 1)) &
+            ~(operation_bytes >> 2) & 0x01010101u;
+        // Gather the four byte flags into stage bits 0 through 3.
+        const uint8_t local_reads = uint8_t((sample_flags * 0x01020408u) >> 24);
         return local_reads & (s.ps->native_combiner->TextureInputs() | kill_mask);
     }
     if (!ValidPixelTextureModes(s.pixel_texture)) return 15;
     std::array<uint8_t,4>texture{},dot{};const auto&r=s.ps->native_combiner->Description().textures;
     auto source=[&](unsigned stage){return stage<4?texture[stage]:uint8_t(15);};
     for(unsigned i=0;i<4;++i){
-        const auto op=s.pixel_texture.operations[i];const uint8_t own=uint8_t(1u<<i),prior=source(r.stages[i].input_stage);
+        const auto op=operations[i];const uint8_t own=uint8_t(1u<<i),prior=source(r.stages[i].input_stage);
         switch(op){
         case PixelTextureOp::Zero:case PixelTextureOp::PassThrough:case PixelTextureOp::ClipPlane:break;
         case PixelTextureOp::Project2D:case PixelTextureOp::Project3D:case PixelTextureOp::Cube:texture[i]=own;break;
@@ -67,7 +71,7 @@ inline uint8_t NativeSampledImageStages(const State&s)noexcept{
     uint8_t mask=0;const auto used=s.ps->native_combiner->TextureInputs();
     for(unsigned i=0;i<4;++i){
         const bool kill = (kill_mask >> i) & 1;
-        if((used>>i&1)||(kill&&PixelTextureSamples(s.pixel_texture.operations[i])))mask|=texture[i];
+        if((used>>i&1)||(kill&&PixelTextureSamples(operations[i])))mask|=texture[i];
     }
     return mask;
 }

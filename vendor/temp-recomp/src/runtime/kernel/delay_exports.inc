@@ -40,7 +40,8 @@ KERNEL_EXPORT(99, KeDelayExecutionThread, 3) {
     };
     SuspendPoint();
     if (interval == 0) {
-        std::this_thread::yield();
+        if (temp_recomp::GuestCpu::Enabled()) temp_recomp::GuestCpu::YieldTurn();
+        else std::this_thread::yield();
         return kSuccess;
     }
     if(TryPollingDelay(interval,alertable,deadline))return kSuccess;
@@ -65,9 +66,7 @@ KERNEL_EXPORT(99, KeDelayExecutionThread, 3) {
     while (now() < deadline) {
         int64_t left = deadline - now();
         {
-#if TEMP_RECOMP_GUEST_EXECUTION_TRACKING
             [[maybe_unused]] const guest_execution::Park parked;
-#endif
             // Short nonalertable waits do no guest work between host sleeps.
             // Keep APC polling and saturated or long deadlines on the same path.
             constexpr auto poll_ns = 2'000'000LL;

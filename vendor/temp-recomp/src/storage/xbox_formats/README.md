@@ -5,9 +5,9 @@ inspection, ISO input, and extraction. They were imported from
 [XboxRecomp](https://github.com/sp00nznet/xboxrecomp) and retain their license.
 
 The imported files under tools/xiso and tools/xbe_parser now live under xiso
-and xbe_parser here. The render helpers moved from src/render in the import to
-src/render/support in temp-recomp. source.json records the original paths
-and import hashes for both components. The XDVDFS reader also includes local
+and xbe_parser here. The render helpers from the same import were later
+removed from temp-recomp because nothing used them. source.json records the
+original paths and import hashes. The XDVDFS reader also includes local
 checks for truncated descriptors and directories.
 
 NOTICE records the original attribution. The xemu audio and register files
