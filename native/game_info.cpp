@@ -20,7 +20,7 @@ void KeyboardPoll(int port, input::Pad& pad) { keyboard.Merge(port, pad, Keyboar
 void Initialize() {
     auto& s = app::Get();
     s.display_mode = app::DisplayMode::Windowed;
-    s.width = 640; s.height = 480; s.aspect_ratio = "4:3";
+    s.width = 640; s.height = 480; s.aspect_ratio = "auto";
     s.ultrawide = false; s.hdr = "off"; s.render_percent = 100;
     s.fps_cap = 60; s.vsync = false;
     LOGR("The Warriors: automatic temp-recomp integration; no game hooks");
